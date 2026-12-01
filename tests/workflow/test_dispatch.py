@@ -130,6 +130,43 @@ class DispatchSubmitTests(unittest.TestCase):
         self.assertEqual(popen.call_count, 1)
         self.assertIn('_luna-worker', popen.call_args.args[0])
 
+    def test_missing_settings_keep_default_reviewer_for_submit_and_old_receipt(self):
+        fake_dispatch_path = self.root / 'dispatch.py'
+        with mock.patch.object(dispatch, '__file__', str(fake_dispatch_path)), \
+                mock.patch.object(dispatch.subprocess, 'Popen'):
+            for backend in ('dsh', 'luna'):
+                with self.subTest(backend=backend):
+                    result = self.run_submit(self.args(backend=backend))
+                    self.assertEqual(result['final_reviewer'], 'gpt-6.1-sol')
+                    job_path = Path(result['job_file'])
+                    job = self.read_job(result)
+                    del job['final_reviewer']
+                    job_path.write_text(json.dumps(job))
+                    self.assertEqual(dispatch.summary(job_path.parent)['final_reviewer'],
+                                     'gpt-6.1-sol')
+
+    def test_configured_reviewer_is_saved_without_changing_old_receipts(self):
+        fake_dispatch_path = self.root / 'dispatch.py'
+        settings = fake_dispatch_path.with_name('workflow.json')
+        settings.write_text(json.dumps({'final_reviewer': 'gpt-6.2-sol',
+                                        'dsh_model': 'configured-model'}))
+        with mock.patch.object(dispatch, '__file__', str(fake_dispatch_path)):
+            result = self.run_submit(self.args())
+            self.assertEqual(self.read_job(result)['final_reviewer'], 'gpt-6.2-sol')
+            self.assertEqual(self.calls[-1][3]['model'], 'configured-model')
+            settings.write_text('{broken')
+            self.assertEqual(dispatch.summary(Path(result['job_file']).parent)['final_reviewer'],
+                             'gpt-6.2-sol')
+
+    def test_invalid_settings_leave_no_job_or_backend_call(self):
+        fake_dispatch_path = self.root / 'dispatch.py'
+        fake_dispatch_path.with_name('workflow.json').write_text('{broken')
+        with mock.patch.object(dispatch, '__file__', str(fake_dispatch_path)):
+            with self.assertRaises(json.JSONDecodeError):
+                self.run_submit(self.args())
+        self.assertFalse(self.runs.exists())
+        self.assertEqual(self.calls, [])
+
     def test_luna_multimodal_is_rejected_before_worker_starts(self):
         with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
             with self.assertRaisesRegex(ValueError, '交回旗舰档'):

@@ -14,6 +14,19 @@ import uuid
 from luna_worker import write_json
 
 
+DEFAULT_REVIEWER = 'gpt-6.1-sol'
+
+
+def read_workflow_settings() -> dict:
+    try:
+        settings = json.loads(Path(__file__).with_name('workflow.json').read_text())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(settings, dict):
+        raise ValueError('workflow.json 必须是 JSON 对象')
+    return settings
+
+
 def project_title(cwd: Path) -> str:
     """Use the matching Codex project name; never infer from the focused UI."""
     path = Path.home() / '.codex/.codex-global-state.json'
@@ -85,8 +98,10 @@ def summary(job_dir: Path) -> dict:
     result = {k: job.get(k) for k in ['job_id', 'backend', 'cwd', 'project_title', 'task_title']}
     result['speed_priority'] = speed_priority
     result['phase'] = job.get('phase', 'execute')
-    result['final_reviewer'] = job.get('final_reviewer',
-                                       'dsh' if speed_priority else 'gpt-6.1-sol')
+    result['final_reviewer'] = job.get('final_reviewer') or (
+        'dsh' if speed_priority
+        else read_workflow_settings().get('final_reviewer') or DEFAULT_REVIEWER
+    )
     result.update(state)
     result['job_file'] = str(job_dir / 'job.json')
     if (job_dir / 'result.txt').exists():
@@ -134,6 +149,8 @@ def submit(args):
         raise ValueError('任务简报为空')
     if len(brief.encode()) > 1024 * 1024:
         raise ValueError('简报超过 1 MiB，请改用必要资料的文件路径')
+    settings = read_workflow_settings()
+    reviewer = 'dsh' if speed_priority else settings.get('final_reviewer') or DEFAULT_REVIEWER
     title = args.project_title or project_title(cwd)
     job_id = 'cw-' + uuid.uuid4().hex
     base = Path(args.runs_dir).expanduser().resolve() if args.runs_dir else cwd / '.workflow-runs'
@@ -143,7 +160,7 @@ def submit(args):
     job = {'job_id': job_id, 'backend': backend, 'cwd': str(cwd),
            'project_title': title, 'task_title': args.task_title,
            'speed_priority': speed_priority, 'phase': phase,
-           'final_reviewer': 'dsh' if speed_priority else 'gpt-6.1-sol',
+           'final_reviewer': reviewer,
            'parent_thread_id': os.environ.get('CODEX_THREAD_ID'),
            'sandbox': args.sandbox, 'timeout': args.timeout,
            'session_id': job_id, 'client_message_id': job_id + '-initial',
@@ -161,8 +178,6 @@ def submit(args):
                                     start_new_session=True)
     else:
         from dsh_bridge import discover, submit as dsh_submit
-        settings_path = Path(__file__).with_name('workflow.json')
-        settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
         catalog = discover()
         permission = next((item['selectionId'] for item in catalog['permissions']
                            if item.get('enabled') and
