@@ -45,7 +45,7 @@ def inspect():
     if len(skills) != 4:
         errors.append('Expected four deployable workflow skills')
     for skill in skills:
-        text = skill.read_text()
+        text = skill.read_text(encoding='utf-8')
         frontmatter = re.match(r'^---\n([\s\S]*?)\n---(?:\n|$)', text)
         if (not frontmatter or
                 not re.search(r'^name:\s*\S', frontmatter[1], re.M) or
@@ -57,7 +57,7 @@ def inspect():
     optional = sorted((ROOT / 'optional/superpowers/skills').glob('*/SKILL.md'))
     if len(optional) != 15 or not (ROOT / 'optional/superpowers/LICENSE').is_file():
         errors.append('Expected complete licensed Superpowers skill snapshot')
-    records = (ROOT / 'docs/corrections/records.md').read_text()
+    records = (ROOT / 'docs/corrections/records.md').read_text(encoding='utf-8')
     template = records.split('## 条目模板\n', 1)[-1].split('\n## 正式记录\n', 1)[0]
     if (template.count('```') != 2 or '## 正式记录' not in records or
             '<a id="corr-YYYYMMDD-NNN"></a>' not in template):
