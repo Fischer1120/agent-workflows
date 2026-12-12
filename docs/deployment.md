@@ -27,53 +27,57 @@ python3 scripts/install.py --global \
   --records-root "/absolute/workflow records" --apply
 ```
 
-安装保留 `config.toml` 和 `workflow.json` 中的现有配置，显式指定 `--dsh-model` 时只更新相关模型选择。已接入 Sol 与 Astra 同系列自动更新的 Codex 环境继续使用本机原有的 `resolve_models.py`。认证由宿主配置。若现有指令标记损坏或目标路径经过符号链接，安装器会停止，需先核对输出中的具体路径。安装目录由宿主实际支持的位置决定。
-
-Codex 的全局与项目指令、技能目录约定参考 [官方自定义说明](https://developers.openai.com/codex/customization/overview)。其他 agent 可以读取同一份技能，但它们的工具、子代理入口和运行时协议需要分别适配。
+安装器不改 `config.toml`。旧工作流若仍使用成对的 Sol 6.1 或 6.2 默认值且未配置新档位或固定版本，升级时会把协调和审查改为 Astra，并补齐 Sol 和 Terra。自定义审查模型、已有 DSH 选择和额外字段会保留。部署前核对预览，保留备份。已启动的会话不会被切换。全局重装仅保留指向同一已安装脚本的标准自动同步命令。路径更换或项目级重装时，若原托管区段含写入选项，预览会提示恢复只读查询。自定义同步规则请放在托管区段外。
 
 ## 使用宿主原生工作流
 
-Claude Code、Antigravity 等宿主优先使用当前版本的原生入口制定计划、分派子代理、查询状态和安排审查。已有任务计划时，沿用并更新。宿主提供等效功能的步骤可省去外部命令。
+优先沿用宿主计划、原生子代理和状态查询。普通子代理默认选 Sol，主窗口、关键决策和独立审查选 Astra。Terra 处理需要快速反馈的任务。简单重复的步骤用 Luna。先确认输入模态、工具和权限，多模态任务及其验收须在能查看原件的原生入口完成。
 
-宿主若支持在应用内为子代理、独立任务或独立会话选择 DeepSeek，工作流初始化时先核对凭据。缺少有效凭据时，请用户在应用的安全配置入口录入 DeepSeek API Key。通过宿主的模型供应商设置验证连接和模型，再把可用型号设为非多模态任务的快速模型。密钥只通过宿主的凭据设置或受保护的环境变量提供。DeepSeek 任务的执行、状态查询和验收均走应用内入口。凭据或模型不可用时，报告配置问题，待该路径就绪再派发。
+### 核对和同步型号
 
-初始化时核对宿主是否支持为单个任务选择模型，并验证所需工具和权限。速度优先任务通过所选路径启动独立只读验收。
-
-## 配置 DSH 与派发
-
-工作流按模型档位分工，模型名只是参考实现。旗舰档（`gpt-6.1-sol`、Claude Opus、Gemini 4 等）负责需求与验收标准、任务分解、前端设计和关键决策；中等复杂度、边界明确、要求快速处理的非多模态任务交给 DeepSeek；简单、重复、可独立核验的快速任务交给低端档（`gpt-6-luna` 固定 `max` 并启用 Fast、Claude Haiku 等）；原生中坚子代理（`gpt-6.1-terra`）可选；攻坚档用于旗舰档明确无法解决的十分复杂问题，尽量少用。DeepSeek 快速模型和低端档限于非多模态任务。
-
-外部宿主缺少应用内 DeepSeek 调用能力时，可使用 DSH Bridge。先启动 DSH Desktop，再运行已安装技能的 `scripts/dispatch.py discover`。从结果中选取实际启用模型的 `selectionId`，通过 `--dsh-model` 保存，或在每次派发时显式传入。
-
-下面示例从已安装项目根目录运行：
+以下示例在已安装项目根目录运行。全局安装时将 `wf` 改为实际技能的 scripts 目录。默认只读。Astra 与 Sol 按数字比较目录中可见的稳定版本，Terra 和 Luna 保留现有指定版本。目录缺项、版本倒退或权限不足时停止更新。固定版本可以在本机 `workflow.json` 中设置 `"pinned_models": {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol"}`，再运行同步命令。也可只固定一个系列。
 
 ```sh
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit \
-  --backend dsh --cwd "/absolute/project" --task-title "有界子任务" \
-  --brief-file "/absolute/brief.txt" --sandbox workspace-write --dsh-model "<selectionId>"
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py status \
-  --job-file "/absolute/project/.workflow-runs/cw-.../job.json"
+wf=.agents/skills/codex-tiered-workflow/scripts
+python3 "$wf/resolve_models.py"
+python3 "$wf/resolve_models.py" --apply-workflow
 ```
 
-等待同一任务真正完成，读取 `result.txt` 和必要产物后再开展依赖工作。`idle` 不表示完成，`needs_attention` 不表示失败，投递状态不确定时先查同一会话。等待期间只处理无依赖且文件不重叠的工作。
-
-低端档优先使用宿主入口。需要外部派发时，可用 `--backend luna` 调用 Codex 的低端档。该入口会核实服务端接受指定模型、`max` 和 Fast 后才开始任务。原生中坚子代理和攻坚档走宿主的原生子代理入口。
-
-任务已经在 DSH 会话里发起时，省去 `scripts/dispatch.py` 的跨进程派发，直接用当前会话的原生子代理分派有界子任务。原本给低端档的简单快速任务合并到 DeepSeek 处理；其他宿主没有可用低端档时可合并到选定的 DeepSeek 路径。DSH 任务需要跨进程回执、状态查询或给其他宿主留验收记录时可用派发脚本。
-
-已选择 DSH Bridge 的非多模态速度优先任务用 `--speed-priority` 派发，验收阶段加 `--phase review` 并保持只读：
+只有在用户明确授权的可信安装中才启用全局同步。使用 Python 3.11+ 和实际的 `CODEX_HOME`，缺省为 `~/.codex`。全局同步更新已有 Astra 主模型、已有 Sol 默认子代理和相邻工作流配置。仅在首次明确从 Sol 主模型切到 Astra 时追加 `--migrate-sol`。自定义供应商和不匹配的主模型会阻止写入。不要从未核验的项目运行全局写入命令。
 
 ```sh
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --speed-priority --phase execute --cwd "/absolute/project" --task-title "速度优先执行" --brief-file "/absolute/execute-brief.txt" --sandbox workspace-write
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --speed-priority --phase review --cwd "/absolute/project" --task-title "DSH 独立验收" --brief-file "/absolute/review-brief.txt" --sandbox read-only
+python3 "$wf/resolve_models.py" --apply-defaults
 ```
 
-成品由未参与实现的另一个 DSH 会话或独立 DSH 子代理只读验收。DSH 内发起的同类任务直接在会话内完成，不再绕回派发脚本。
+同步前在目标旁保存私有备份，后续替换失败时尝试恢复本次已改的文件。断电或回滚时再次失去权限须人工核对备份。启用定期同步的环境可在任务开始时运行上述命令。临时指定型号时跳过自动更新，并查验运行时是否支持。
 
-DSH 技能共享是独立的可选步骤，按 [适配器说明](../tools/dsh-codex-import/README.md) 生成本机清单并安装。清单含本机绝对路径，保持在本地。
+### 脚本派发
+
+以下命令为相互独立的示例。在简报中写清输入、授权范围、产物和验收要求。默认只读，确需写入时显式添加 `--sandbox workspace-write`。审查使用新的只读会话，只提供成品和必要原始材料。
+
+```sh
+python3 "$wf/dispatch.py" submit --backend sol --task-title "模块实现" --brief-file "/absolute/task.txt" --sandbox workspace-write
+python3 "$wf/dispatch.py" submit --speed-priority --task-title "快速定位" --brief-file "/absolute/fast.txt"
+python3 "$wf/dispatch.py" submit --backend luna --task-title "固定规则核对" --brief-file "/absolute/simple.txt"
+python3 "$wf/dispatch.py" status --job-file "/absolute/project/.workflow-runs/cw-.../job.json"
+python3 "$wf/dispatch.py" submit --phase review --task-title "独立验收" --brief-file "/absolute/review.txt"
+```
+
+`--speed-priority` 默认执行 Terra。独立审查默认 Astra，即使同时指定速度优先也一样。交给脚本的任务只支持文本，带 `--multimodal` 会在创建任务前停止。核对同一任务的终态并读取非空的 `result.txt` 后，再推进依赖工作。等待期间只做不重叠的独立工作。`needs_attention` 需要核对原因，`submission_unknown` 须先查询原会话，不要重复提交。
+
+### 可选的 DeepSeek 和 DSH
+
+仅在用户选择且允许共享必要材料时使用。支持应用内 DeepSeek 的宿主通过安全设置管理凭据并使用原生入口。缺少直连能力时，可启动 DSH Desktop 并运行下列命令。保持同一真实项目目录，不把凭据、个人目录或实时选择写回发布仓库。
+
+```sh
+python3 "$wf/dispatch.py" discover
+python3 "$wf/dispatch.py" submit --backend dsh --dsh-model "<selectionId>" --task-title "有界任务" --brief-file "/absolute/task.txt"
+```
+
+仅明确选择 DSH 速度优先流程时，执行和验收都加 `--backend dsh --speed-priority`，验收另加 `--phase review --sandbox read-only`。新建独立会话，核对当前轮结束和实际回答。普通 DSH 任务默认交给 Astra 验收。可选的 [DSH 技能共享适配器](../tools/dsh-codex-import/README.md) 使用本机生成的清单。
 
 ## 交付和更新
 
-更新前先拉取目标版本，再运行 `python3 scripts/check.py`。安装器支持重复运行；检查预览后再安装，保留备份和回执。脚本不会删除目标额外文件。
+每次更新先核对本地问题库和上一版之后的变化。将与工作流有关的已验证方法脱敏后写入 [排错案例](workflow-cases.md)，用 `## 版本号 一览` 作为标题，按版本列出编号，保留旧条目。没有可公开的新案例时记录核对结果。同步 `VERSION`、`bundle.json` 和 `CHANGELOG.md`。检查本地私有材料和新产生的文件类型，必要时补充 `.gitignore` 和检查规则。保持两个公开记录模板为空。
 
-独立审查应只收到成品、具体要求及必要原始问题证据。审查者需核对实际文件和运行结果；有视觉成品时还需检查实际渲染。修复后复验受影响部分，最后分别报告本地完成、Git 提交、推送和发布状态。
+先运行 `python3 scripts/check.py`，逐项暂存确认可公开的文件，再运行 `git diff --cached --check` 和 `python3 scripts/check.py --staged`。检查实际差异，尤其是凭据、个人路径、日志、回执和新二进制文件。自动扫描不能替代人工检查。未经授权不推送或发布。

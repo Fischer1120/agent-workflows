@@ -22,6 +22,10 @@ class BridgeError(RuntimeError):
     """Safe diagnostic; remote payloads and credentials are never included."""
 
 
+class SubmissionRejected(BridgeError):
+    """Validation failed before the session creation RPC."""
+
+
 def _endpoint(path: str | Path) -> dict[str, Any]:
     try:
         fd = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NOFOLLOW)
@@ -168,18 +172,20 @@ def _model(catalog, explicit):
     raise BridgeError("DSH exposes multiple models without a default; pass model from discover()")
 
 
-def _permission(catalog, explicit):
+def _permission(catalog, explicit, sandbox="read-only"):
+    if sandbox not in ("read-only", "workspace-write"):
+        raise BridgeError("Unsupported permission preset")
     available = _enabled(catalog)
-    if explicit:
-        if not any(item.get("selectionId") == explicit for item in available):
-            raise BridgeError("Choose an enabled permission selection ID from discover()")
-        return explicit
-    # Only known confining presets are eligible for an automatic selection.
-    for preset in ("read-only", "workspace-write"):
-        for item in available:
-            if item.get("metadata", {}).get("preset") == preset:
-                return item["selectionId"]
-    raise BridgeError("No recognized confining permission is available; pass an explicit permission selection ID")
+    for item in available:
+        key = item.get("selectionId")
+        if not isinstance(key, str) or not key or (explicit is not None and key != explicit):
+            continue
+        if item.get("metadata", {}).get("preset") != sandbox:
+            continue
+        if sum(other.get("selectionId") == key for other in available) != 1:
+            raise BridgeError("Ambiguous permission selection ID")
+        return key
+    raise BridgeError("No enabled permission matches the requested sandbox")
 
 
 def _preset(catalog, explicit):
@@ -220,21 +226,28 @@ def _session(session_id: str) -> dict[str, str]:
 
 def submit(cwd: str | Path, content: str, session_id: str, client_message_id: str,
            model: str | None = None, permission: str | None = None, preset: str | None = None,
-           *, endpoint_path: str | Path = DEFAULT_ENDPOINT, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+           *, sandbox: str = "read-only", endpoint_path: str | Path = DEFAULT_ENDPOINT, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
     """Create one durable DSH session and submit its first prompt, idempotently."""
-    identity = _session(session_id)
-    path = Path(cwd).expanduser()
-    if not path.is_absolute() or not path.is_dir():
-        raise ValueError("cwd must be an existing absolute directory")
-    if not isinstance(content, str) or not content.strip() or len(content) > 1000000:
-        raise ValueError("content must contain non-whitespace text of at most 1000000 characters")
-    if not isinstance(client_message_id, str) or not 1 <= len(client_message_id) <= 512:
-        raise ValueError("client_message_id must contain 1-512 characters")
-    with _Client(endpoint_path, timeout) as client:
+    client = None
+    try:
+        identity = _session(session_id)
+        path = Path(cwd).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("cwd must be an existing absolute directory")
+        if not isinstance(content, str) or not content.strip() or len(content) > 1000000:
+            raise ValueError("content must contain non-whitespace text of at most 1000000 characters")
+        if not isinstance(client_message_id, str) or not 1 <= len(client_message_id) <= 512:
+            raise ValueError("client_message_id must contain 1-512 characters")
+        client = _Client(endpoint_path, timeout)
         catalogs = _catalogs(client)
         selections = {"model": _model(catalogs["models"], model),
-                      "permission": _permission(catalogs["permissions"], permission)}
+                      "permission": _permission(catalogs["permissions"], permission, sandbox)}
         agent_preset = _preset(catalogs["agent_presets"], preset)
+    except (BridgeError, ValueError, OSError, TypeError, KeyError) as exc:
+        if client is not None:
+            client.close()
+        raise SubmissionRejected(str(exc)) from exc
+    with client:
         result = client.call("session.createAndStart", {
             "sessionId": session_id, "content": content, "clientMessageId": client_message_id,
             "cwd": str(path.resolve()), "selections": selections, "agentPreset": agent_preset,
@@ -258,7 +271,11 @@ def status(session_id: str, *, endpoint_path: str | Path = DEFAULT_ENDPOINT,
         snapshot = client.call("session.getSnapshot", {**identity, "limit": limit})
         items = list(snapshot.get("items", []))
         cursor = snapshot.get("nextCursor")
+        seen = set()
         while cursor:
+            if cursor in seen:
+                raise BridgeError("Repeated snapshot cursor")
+            seen.add(cursor)
             page = client.call("session.getSnapshot", {**identity, "cursor": cursor})
             items.extend(page.get("items", []))
             cursor = page.get("nextCursor")
@@ -268,18 +285,22 @@ def status(session_id: str, *, endpoint_path: str | Path = DEFAULT_ENDPOINT,
         latest_start = next((item for item in reversed(items) if item.get("type") == "turn.start"), None)
         latest_user = next((item for item in reversed(items) if item.get("role") == "user"), None)
         end_order = end.get("orderSeq", -1) if end else -1
-        terminal = bool(end and state.get("status") in ("idle", "error")
-                        and (not latest_start or latest_start.get("orderSeq", 0) < end_order)
+        start_order = latest_start.get("orderSeq", 0) if latest_start else 0
+        terminal = bool(end and latest_start and latest_start.get("turnId")
+                        and end.get("turnId") == latest_start["turnId"]
+                        and state.get("status") in ("idle", "error")
+                        and start_order < end_order
                         and (not latest_user or latest_user.get("orderSeq", 0) < end_order))
         turn_id = end.get("turnId") if terminal else (latest_start or {}).get("turnId")
         answers = [item.get("content", {}).get("text", "") for item in items
-                   if terminal and item.get("turnId") == turn_id and item.get("role") == "assistant"
+                   if terminal and start_order < item.get("orderSeq", 0) < end_order
+                   and item.get("turnId") == turn_id and item.get("role") == "assistant"
                    and item.get("type") == "message" and item.get("status") == "done"
                    and item.get("content", {}).get("kind") in ("markdown", "text")]
         return {**identity, "status": state.get("status"), "terminal": terminal,
                 "outcome": end.get("status") if terminal else None,
                 "reason": end.get("content", {}).get("reason") if terminal else None,
-                "answer": next((text for text in reversed(answers) if isinstance(text, str) and text), ""),
+                "answer": next((text for text in reversed(answers) if isinstance(text, str) and text.strip()), ""),
                 "turnId": turn_id, "sourceState": state.get("sourceState"),
                 "selections": state.get("selections", {}), "watermark": snapshot.get("watermark"),
                 "snapshotComplete": snapshot.get("snapshotComplete", False),

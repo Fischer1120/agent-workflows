@@ -735,6 +735,44 @@ class GlobalInstallTests(InstallerTestBase):
         self.assertEqual(payload['backup']['files'][0]['path'], str(agents))
         self.assertEqual(stat.S_IMODE(backed_up[0].stat().st_mode), 0o600)
 
+    def test_upgrade_legacy_tiers_preserves_local_settings_and_reinstalls_cleanly(self):
+        self.install_global()
+        path = self.skills_home / 'codex-tiered-workflow/scripts/workflow.json'
+        old = {'coordinator': 'gpt-6.2-sol', 'final_reviewer': 'gpt-6.2-sol',
+               'dsh_model': 'custom', 'challenge_model': 'gpt-6.2-astra'}
+        path.write_text(json.dumps(old))
+        self.install_global()
+        new = json.loads(path.read_bytes())
+        self.assertEqual(new['coordinator'], 'gpt-6.3-astra')
+        self.assertEqual(new['final_reviewer'], 'gpt-6.3-astra')
+        self.assertEqual(new['medium_model'], 'gpt-6.2-sol')
+        self.assertEqual(new['fast_model'], 'gpt-6.1-terra')
+        self.assertEqual(new['dsh_model'], 'custom')
+        self.assertNotIn('challenge_model', new)
+        self.assertEqual(self.install_global()['file_count'], 0)
+        old['final_reviewer'] = 'custom-review'
+        path.write_text(json.dumps(old))
+        self.install_global()
+        self.assertEqual(json.loads(path.read_bytes())['final_reviewer'], 'custom-review')
+
+    def test_reinstall_keeps_enabled_global_sync_only_for_same_resolver(self):
+        self.install_global()
+        path = self.codex_home / 'AGENTS.md'
+        resolver = self.skills_home / 'codex-tiered-workflow/scripts/resolve_models.py'
+        command = f'每次任务开始时运行 `python3 "{resolver}" --apply-defaults`'
+        original = path.read_text(encoding='utf-8')
+        self.assertNotIn('--apply-defaults', original)
+        path.write_text(original.replace('## 默认协作工作流', '## 默认协作工作流\n' + command),
+                        encoding='utf-8')
+        self.install_global()
+        current = path.read_text(encoding='utf-8')
+        self.assertEqual(current.count(command), 1)
+        self.assertEqual(self.install_global()['file_count'], 0)
+        path.write_text(current.replace(command, command.replace('resolve_models', 'other')),
+                        encoding='utf-8')
+        self.assertTrue(self.install_global()['warnings'])
+        self.assertNotIn('--apply-defaults', path.read_text(encoding='utf-8'))
+
     def test_existing_dsh_model_choice_is_preserved_on_upgrade(self):
         self.install_global()
         workflow_path = self.skills_home / 'codex-tiered-workflow' / 'scripts' / 'workflow.json'

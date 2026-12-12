@@ -1,12 +1,12 @@
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".agents/skills/codex-tiered-workflow/scripts"))
-
+"""Offline tests for the bounded Codex app-server worker, including legacy Luna jobs."""
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".agents/skills/codex-tiered-workflow/scripts"))
 
 import luna_worker
 
@@ -43,10 +43,11 @@ class FakeAppServer:
 
 
 class LunaWorkerTests(unittest.TestCase):
-    def make_job(self, root):
+    def make_job(self, root, **overrides):
         root = Path(root)
         self.cwd = str(root)
         job = {"cwd": str(root), "sandbox": "workspace-write", "timeout": 1}
+        job.update(overrides)
         (root / "job.json").write_text(json.dumps(job))
         (root / "brief.txt").write_text("Complete the small task.")
         return job
@@ -67,9 +68,33 @@ class LunaWorkerTests(unittest.TestCase):
         with mock.patch.object(luna_worker, "AppServer", return_value=server) as app_server:
             luna_worker.run(Path(job_dir))
         app_server.assert_called_once()
+        return app_server.call_args.args
 
     def read_status(self, job_dir):
         return json.loads((Path(job_dir) / "status.json").read_text())
+
+    def make_review(self, root, **overrides):
+        settings = {"backend": "astra", "phase": "review", "sandbox": "read-only",
+                    "model": "custom-reviewer", "final_reviewer": "custom-reviewer",
+                    "requested_effort": "xhigh", "requested_service_tier": "default"}
+        settings.update(overrides)
+        return self.make_job(root, **settings)
+
+    def review_response(self, **overrides):
+        response = self.thread_response("default")
+        response.update(model="custom-reviewer", reasoningEffort="xhigh",
+                        sandbox={"type": "readOnly"}, approvalPolicy="never")
+        response.update(overrides)
+        return response
+
+    def message(self, text, *, thread="thread-1", turn="turn-1", phase="final_answer"):
+        return {"method": "item/completed", "params": {
+            "threadId": thread, "turnId": turn,
+            "item": {"type": "agentMessage", "text": text, "phase": phase}}}
+
+    def completed(self, *, status="completed"):
+        return {"method": "turn/completed", "params": {
+            "threadId": "thread-1", "turn": {"id": "turn-1", "status": status}}}
 
     def test_default_service_tier_fails_before_turn_start(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -87,22 +112,7 @@ class LunaWorkerTests(unittest.TestCase):
             self.assertTrue(server.closed)
 
     def test_priority_tier_agent_message_and_completed_turn_save_result(self):
-        events = [
-            {
-                "method": "item/completed",
-                "params": {
-                    "threadId": "thread-1",
-                    "item": {"type": "agentMessage", "text": "Task result"},
-                },
-            },
-            {
-                "method": "turn/completed",
-                "params": {
-                    "threadId": "thread-1",
-                    "turn": {"id": "turn-1", "status": "completed"},
-                },
-            },
-        ]
+        events = [self.message("Task result"), self.completed()]
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
             server = FakeAppServer(self.thread_response("priority"), events)
@@ -117,6 +127,77 @@ class LunaWorkerTests(unittest.TestCase):
             self.assertEqual(status["turn_status"], "completed")
             self.assertEqual((Path(temp_dir) / "result.txt").read_text(), "Task result\n")
             self.assertIn("turn/start", [method for method, _ in server.calls])
+
+    def test_review_uses_verified_read_only_thread_and_its_active_turn(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.make_review(temp_dir)
+            server = FakeAppServer(self.review_response(), [
+                self.message("Wrong thread", thread="thread-2"),
+                self.message("Prior turn", turn="prior-turn"),
+                self.message("Progress", phase="commentary"),
+                self.message("Review passed"),
+                self.completed(),
+            ])
+
+            self.assertEqual(self.run_with_server(temp_dir, server),
+                             (self.cwd, "custom-reviewer", "xhigh", "default"))
+
+            requests = dict(server.calls)
+            start = requests["thread/start"]
+            self.assertEqual(start["model"], "custom-reviewer")
+            self.assertEqual(start["sandbox"], "read-only")
+            self.assertEqual(start["serviceTier"], "default")
+            self.assertEqual(start["approvalPolicy"], "never")
+            self.assertTrue(start["ephemeral"])
+            self.assertFalse(start["config"]["features.fast_mode"])
+            self.assertFalse(start["config"]["features.multi_agent"])
+            self.assertEqual(start["config"]["model_reasoning_effort"], "xhigh")
+            self.assertEqual(requests["turn/start"], {
+                "threadId": "thread-1",
+                "input": [{"type": "text", "text": "Complete the small task."}],
+            })
+            self.assertEqual(self.read_status(temp_dir)["status"], "completed")
+            self.assertEqual((Path(temp_dir) / "result.txt").read_text(), "Review passed\n")
+
+    def test_review_mismatches_fail_before_sending_brief(self):
+        for response_field, value in {
+            "model": "gpt-6.2-sol",
+            "reasoningEffort": "high",
+            "serviceTier": "priority",
+            "sandbox": {"type": "workspaceWrite"},
+            "approvalPolicy": "on-request",
+        }.items():
+            with self.subTest(response_field=response_field), tempfile.TemporaryDirectory() as temp_dir:
+                self.make_review(temp_dir)
+                server = FakeAppServer(self.review_response(**{response_field: value}))
+
+                self.run_with_server(temp_dir, server)
+
+                status = self.read_status(temp_dir)
+                self.assertEqual(status["status"], "failed")
+                self.assertEqual(status["effective"][response_field], value)
+                self.assertNotIn("turn/start", dict(server.calls))
+                self.assertFalse((Path(temp_dir) / "result.txt").exists())
+
+    def test_tampered_review_job_cannot_start_a_writable_worker(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.make_review(temp_dir, sandbox="workspace-write")
+            with mock.patch.object(luna_worker, "AppServer") as app_server:
+                luna_worker.run(Path(temp_dir))
+            app_server.assert_not_called()
+            self.assertEqual(self.read_status(temp_dir)["status"], "failed")
+
+    def test_blank_completed_review_requires_attention(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.make_review(temp_dir)
+            server = FakeAppServer(self.review_response(), [self.message(" \n "), self.completed()])
+
+            self.run_with_server(temp_dir, server)
+
+            status = self.read_status(temp_dir)
+            self.assertEqual(status["status"], "needs_attention")
+            self.assertEqual(status["turn_status"], "completed")
+            self.assertFalse((Path(temp_dir) / "result.txt").exists())
 
     def test_server_permission_request_needs_attention_without_approval(self):
         permission_request = {

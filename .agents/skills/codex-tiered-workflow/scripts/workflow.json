@@ -6,8 +6,10 @@
   "luna_model": "gpt-6-luna",
   "luna_effort": "max",
   "luna_service_tier": "fast",
-  "coordinator": "gpt-6.1-sol",
+  "coordinator": "gpt-6.3-astra",
   "coordinator_effort": "xhigh",
-  "final_reviewer": "gpt-6.1-sol",
-  "dsh_provider": null
+  "final_reviewer": "gpt-6.3-astra",
+  "dsh_provider": null,
+  "medium_model": "gpt-6.2-sol",
+  "fast_model": "gpt-6.1-terra"
 }

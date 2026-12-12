@@ -1,46 +1,20 @@
 #!/usr/bin/env python3
 """Run offline checks for the public workflow bundle without calling models."""
 from pathlib import Path
-import ast
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
 
+from check_public import inspect_public
+
 ROOT = Path(__file__).resolve().parents[1]
-IGNORED = {'.git', '__pycache__', '.work', '.verification', '.workflow-runs',
-           '.workflow-backups', 'node_modules'}
-
-
-def public_files():
-    for path in ROOT.rglob('*'):
-        rel = path.relative_to(ROOT)
-        if not path.is_file() or any(part in IGNORED for part in rel.parts):
-            continue
-        if rel.as_posix() == 'tools/dsh-codex-import/manifest.json':
-            continue
-        yield path
-
 
 def inspect():
     errors = []
-    count = 0
-    personal_path = re.compile(re.escape('/' + 'Users' + '/') + r'[^/\s]+/')
-    secret = re.compile(r'(?:gh' + r'[opusr]_[A-Za-z0-9]{30,}|sk' + r'-[A-Za-z0-9_-]{32,}|-----BEGIN ' + r'(?:RSA |EC |OPENSSH )?PRIVATE KEY-----)')
-    for path in public_files():
-        count += 1
-        if path.suffix in {'.png', '.jpg', '.jpeg', '.gif', '.webp'}:
-            continue
-        text = path.read_text(encoding='utf-8')
-        if personal_path.search(text):
-            errors.append(f'Personal absolute path: {path.relative_to(ROOT)}')
-        if secret.search(text):
-            errors.append(f'Possible credential: {path.relative_to(ROOT)}')
-        if path.suffix == '.py':
-            ast.parse(text, filename=str(path))
-        if path.suffix == '.json':
-            json.loads(text)
+    count = inspect_public(ROOT)
     skills = sorted((ROOT / '.agents/skills').glob('*/SKILL.md'))
     if len(skills) != 4:
         errors.append('Expected four deployable workflow skills')
@@ -57,11 +31,6 @@ def inspect():
     optional = sorted((ROOT / 'optional/superpowers/skills').glob('*/SKILL.md'))
     if len(optional) != 15 or not (ROOT / 'optional/superpowers/LICENSE').is_file():
         errors.append('Expected complete licensed Superpowers skill snapshot')
-    records = (ROOT / 'docs/corrections/records.md').read_text(encoding='utf-8')
-    template = records.split('## 条目模板\n', 1)[-1].split('\n## 正式记录\n', 1)[0]
-    if (template.count('```') != 2 or '## 正式记录' not in records or
-            '<a id="corr-YYYYMMDD-NNN"></a>' not in template):
-        errors.append('Incomplete correction record template')
     if errors:
         raise RuntimeError('\n'.join(errors))
     print(json.dumps({'public_files_checked': count, 'skills': len(skills),
@@ -70,7 +39,21 @@ def inspect():
 
 
 def main():
-    inspect()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--staged', action='store_true',
+                        help='scan the contents to be committed from the Git index')
+    args = parser.parse_args()
+    try:
+        if args.staged:
+            count = inspect_public(ROOT, staged=True)
+            print(f'Publication check passed for {count} Git index files.', flush=True)
+            return 0
+        inspect()
+    except (OSError, RuntimeError, ValueError) as error:
+        if not isinstance(error, RuntimeError):
+            error = 'Unable to read the publication inputs.'
+        print(error, file=sys.stderr)
+        return 1
     subprocess.run([sys.executable,
                     '.agents/skills/humanizer/scripts/validate-package.py'],
                    cwd=ROOT, check=True)
@@ -83,7 +66,8 @@ def main():
                        cwd=ROOT, check=True,
                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
     print('Offline workflow checks passed.', flush=True)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

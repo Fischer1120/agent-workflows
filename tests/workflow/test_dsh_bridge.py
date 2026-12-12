@@ -49,6 +49,7 @@ class FakeBridge:
                         result = {"permissions": [
                             {"selectionId": "unsafe", "enabled": True,
                              "metadata": {"preset": "danger-full-access"}},
+                            {"selectionId": "read", "enabled": True, "metadata": {"preset": "read-only"}},
                             {"selectionId": "confined", "enabled": True,
                              "metadata": {"preset": "workspace-write"}}]}
                     elif method == "catalog.listAgentPresets":
@@ -104,13 +105,13 @@ class BridgeTests(unittest.TestCase):
         with FakeBridge() as fake:
             result = bridge.discover(endpoint_path=fake.endpoint)
             self.assertTrue(result["available"])
-            self.assertEqual(result["defaults"], {"model": "model-live", "permission": "confined", "preset": "standard"})
+            self.assertEqual(result["defaults"], {"model": "model-live", "permission": "read", "preset": "standard"})
             self.assertNotIn("test-private-token", json.dumps(result))
             self.assertFalse(any(method.startswith("session.") for method, _ in fake.calls))
 
     def test_submit_uses_live_catalog_and_shared_cwd(self):
         with FakeBridge() as fake:
-            result = bridge.submit(fake.directory.name, "Small task", "task_1", "message_1", endpoint_path=fake.endpoint)
+            result = bridge.submit(fake.directory.name, "Small task", "task_1", "message_1", sandbox="workspace-write", endpoint_path=fake.endpoint)
             self.assertTrue(result["accepted"])
             payload = fake.calls[-1][1]
             self.assertEqual(payload["cwd"], str(Path(fake.directory.name).resolve()))
@@ -156,7 +157,32 @@ class BridgeTests(unittest.TestCase):
         unsafe = [{"selectionId": "full", "enabled": True, "metadata": {"preset": "danger-full-access"}}]
         with self.assertRaises(bridge.BridgeError):
             bridge._permission(unsafe, None)
-        self.assertEqual(bridge._permission(unsafe, "full"), "full")
+        with self.assertRaises(bridge.BridgeError):
+            bridge._permission(unsafe, "full")
+        with self.assertRaises(bridge.BridgeError):
+            bridge._permission(catalog[:1], None)
+        with self.assertRaises(bridge.BridgeError):
+            bridge._permission(catalog, "write")
+        with self.assertRaises(bridge.BridgeError):
+            bridge._permission(catalog * 2, "read")
+
+    def test_mismatched_preset_never_starts_a_session(self):
+        with FakeBridge() as fake:
+            for key in ("unsafe", "confined"):
+                with self.assertRaises(bridge.SubmissionRejected):
+                    bridge.submit(fake.directory.name, "Task", "task", "message",
+                                  permission=key, endpoint_path=fake.endpoint)
+            self.assertNotIn("session.createAndStart", [method for method, _ in fake.calls])
+
+    def test_late_previous_turn_and_missing_start_are_not_terminal(self):
+        items = [item(1, "turn.start"), item(2, "message", "assistant", "old"),
+                 item(3, "turn.start", turn="turn-2"), item(4, "turn.end")]
+        with FakeBridge(items=items) as fake:
+            for sample in (items, items[-1:]):
+                fake.items = sample
+                result = bridge.status("task", endpoint_path=fake.endpoint)
+                self.assertFalse(result["terminal"])
+                self.assertEqual(result["answer"], "")
 
     def test_failed_and_interrupted_turns_keep_distinct_outcomes(self):
         for outcome, reason, state in (("failed", "error", "error"),

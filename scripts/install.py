@@ -27,6 +27,8 @@ import re
 import stat
 import sys
 import tempfile
+
+from check_public import ignored_path, inspect_content, read_rules
 from datetime import datetime
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -202,13 +204,18 @@ def makedirs_private(path: Path) -> None:
 
 def source_skill_files(skill: str):
     base = SOURCE_SKILLS / skill
-    if not base.is_dir():
+    if base.is_symlink() or base.resolve() != base or not base.is_dir():
         raise InstallError(f'缺少源技能目录: {base}')
     files = []
+    rules = read_rules((SOURCE_ROOT / '.gitignore').read_bytes())
     for path in sorted(base.rglob('*')):
         rel = path.relative_to(base)
         if any(part in EXCLUDED_DIR_NAMES for part in rel.parts):
             continue
+        if ignored_path(path.relative_to(SOURCE_ROOT).as_posix(), rules, directory=path.is_dir()):
+            continue
+        if path.is_symlink():
+            raise InstallError(f'源技能文件不能是符号链接: {path}')
         if not path.is_file():
             continue
         if path.name in EXCLUDED_FILE_NAMES or path.suffix in EXCLUDED_SUFFIXES:
@@ -495,6 +502,15 @@ def plan_workflow_json(target: Path, existing, selection_id):
     data = dict(defaults)
     if current:
         data.update(current)
+        # Only migrate the known uncustomized pair from pre-four-tier installs.
+        old = current.get('coordinator')
+        if (old in ('gpt-6.1-sol', 'gpt-6.2-sol') and
+                current.get('final_reviewer', old) == old and
+                not any(key in current for key in ('medium_model', 'fast_model', 'pinned_models'))):
+            for key in ('coordinator', 'final_reviewer'):
+                data[key] = defaults[key]
+            if data.get('challenge_model') in ('gpt-6-astra', 'gpt-6.2-astra'):
+                data.pop('challenge_model')
     previous_model = current.get('dsh_model') if current else None
     if selection_id is not None:
         data['dsh_model'] = selection_id
@@ -633,6 +649,8 @@ def build_plan(mode: str, project, codex_home, skills_home, records_root,
         if existing is not None:
             records_files.append({'path': str(target), 'action': 'preserve'})
             continue
+        if source.is_symlink() or inspect_content('docs/corrections/' + name, source.read_bytes()):
+            raise InstallError('纠正记录源文件必须是公开的空模板，拒绝复制私人记录')
         source_data = render_records_document(
             read_text(source, '记录模板'), ctx
         ).encode('utf-8')
@@ -683,6 +701,27 @@ def build_plan(mode: str, project, codex_home, skills_home, records_root,
             action = 'create'
         else:
             data, marker_actions = merge_agents(existing, merge_blocks)
+            # Retain only the exact, previously enabled command in a trusted global
+            # installation. Never infer consent from a project file or example.
+            previous = existing.decode('utf-8')
+            if WORKFLOW_SKILL in marker_ranges(previous):
+                block = extract_block(previous, WORKFLOW_SKILL)
+                resolver = ctx['tiered_script'].with_name('resolve_models.py')
+                command = f'每次任务开始时运行 `python3 {shell_arg(resolver)} --apply-defaults`'
+                if (mode == 'global' and path == agents_path and resolver.is_file()
+                        and command in block and '`' not in str(resolver)):
+                    original = merge_blocks[WORKFLOW_SKILL]
+                    updated = original.replace(
+                        '从该技能的 scripts 目录运行 `python3 resolve_models.py` 核对目录。'
+                        '仅在用户已启用同步的可信安装中按授权使用写入选项。',
+                        command + '。用户指定固定版本时跳过自动更新。')
+                    if command not in updated:
+                        raise InstallError('无法保留已有型号同步指令')
+                    data, marker_actions = merge_agents(
+                        existing, {**merge_blocks, WORKFLOW_SKILL: updated})
+                elif '--apply-defaults' in block:
+                    warnings.append(f'{path} 的原托管区段含写入选项。新模板仅查询目录，'
+                                    '如需保留个性化同步，请先核对授权并将指令移至托管区段外。')
             action = 'unchanged' if data == existing else 'merge'
         if action != 'unchanged':
             ops.append({

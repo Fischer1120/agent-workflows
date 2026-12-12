@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dispatch main-model assignments to DSH (DeepSeek) or to a low-end fast model."""
+"""Dispatch bounded tasks to a Codex model tier or an explicitly selected DSH bridge."""
 from __future__ import annotations
 
 import argparse
@@ -11,15 +11,19 @@ import sys
 import time
 import uuid
 
-from luna_worker import write_json
+from luna_worker import LUNA_DEFAULTS, write_json
 
 
-DEFAULT_REVIEWER = 'gpt-6.1-sol'
+DEFAULT_COORDINATOR = 'gpt-6.3-astra'
+DEFAULT_REVIEWER = DEFAULT_COORDINATOR
+DEFAULT_MEDIUM_MODEL = 'gpt-6.2-sol'
+DEFAULT_FAST_MODEL = 'gpt-6.1-terra'
+BACKENDS = ('astra', 'sol', 'terra', 'luna', 'dsh')
 
 
 def read_workflow_settings() -> dict:
     try:
-        settings = json.loads(Path(__file__).with_name('workflow.json').read_text())
+        settings = json.loads(Path(__file__).with_name('workflow.json').read_text(encoding='utf-8'))
     except FileNotFoundError:
         return {}
     if not isinstance(settings, dict):
@@ -44,15 +48,18 @@ def project_title(cwd: Path) -> str:
 
 
 def resolve_backend(args) -> str:
-    """Speed-priority tasks default to DSH; ordinary tasks still require an explicit backend."""
+    """Choose defaults only for phases with a defined workflow route."""
     speed_priority = bool(getattr(args, 'speed_priority', False))
+    phase = getattr(args, 'phase', 'execute')
     backend = getattr(args, 'backend', None)
     if backend is None:
+        if phase == 'review':
+            return 'astra'
         if speed_priority:
-            return 'dsh'
-        raise ValueError('普通任务必须显式指定 --backend（dsh 或 luna）')
-    if speed_priority and backend == 'luna':
-        raise ValueError('速度优先任务只能派发给 DSH；低端快速档不支持速度优先')
+            return 'terra'
+        raise ValueError('普通执行任务必须显式指定 --backend（astra、sol、terra、luna 或 dsh）')
+    if backend not in BACKENDS:
+        raise ValueError(f'不支持的后端：{backend}')
     return backend
 
 
@@ -60,27 +67,66 @@ def validate_phase(args, backend: str) -> None:
     """Reject unsupported combinations before a job directory or backend call exists."""
     speed_priority = bool(getattr(args, 'speed_priority', False))
     phase = getattr(args, 'phase', 'execute')
-    if phase != 'review':
+    if backend != 'dsh' and (getattr(args, 'dsh_model', None) or getattr(args, 'dsh_preset', None)):
+        raise ValueError('--dsh-model 和 --dsh-preset 需要显式指定 --backend dsh')
+    if phase == 'execute':
+        if speed_priority and backend not in ('terra', 'dsh'):
+            raise ValueError('速度优先执行只支持 Terra 或显式指定的 DSH 后端')
         return
-    if not speed_priority:
-        raise ValueError('review 阶段只允许速度优先任务')
-    if backend != 'dsh':
-        raise ValueError('review 阶段只允许 DSH 后端')
+    if phase != 'review':
+        raise ValueError(f'不支持的任务阶段：{phase}')
+    if backend != 'astra' and not (backend == 'dsh' and speed_priority):
+        raise ValueError('review 阶段使用 Astra，显式 DSH 只支持速度优先验收')
     if args.sandbox != 'read-only':
         raise ValueError('review 阶段只允许 read-only 沙箱')
 
 
+def setting(settings: dict, key: str, default: str) -> str:
+    value = settings.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f'workflow.json 的 {key} 必须是非空字符串')
+    return value
+
+
+def codex_settings(settings: dict, backend: str, phase: str, reviewer: str) -> dict:
+    if backend == 'luna':
+        effort = setting(settings, 'luna_effort', LUNA_DEFAULTS['requested_effort'])
+        tier = setting(settings, 'luna_service_tier', LUNA_DEFAULTS['requested_service_tier'])
+        if effort != 'max' or tier != 'fast':
+            raise ValueError('Luna 派发需要 max 推理强度和 Fast 服务档')
+        return {
+            'model': setting(settings, 'luna_model', LUNA_DEFAULTS['model']),
+            'requested_effort': effort,
+            'requested_service_tier': tier,
+        }
+
+    effort = None
+    if backend == 'astra':
+        model = reviewer if phase == 'review' else setting(settings, 'coordinator', DEFAULT_COORDINATOR)
+        effort = setting(settings, 'coordinator_effort', 'xhigh')
+    elif backend == 'sol':
+        model = setting(settings, 'medium_model', DEFAULT_MEDIUM_MODEL)
+    else:
+        model = setting(settings, 'fast_model', DEFAULT_FAST_MODEL)
+    return {'model': model, 'requested_effort': effort, 'requested_service_tier': 'default'}
+
+
 def build_prompt(title: str, task_title: str, cwd: Path, brief: str,
-                 speed_priority: bool, phase: str) -> str:
+                 backend: str, speed_priority: bool, phase: str) -> str:
     base = (f'Codex 项目：{title}\n子任务：{task_title}\n'
             f'共享项目目录：{cwd}\n')
     if phase == 'review':
-        return (base +
+        review = (base +
                 '你接受旗舰档主模型的任务分派，只执行这份独立验收简报，不启动其他模型或重新分配任务，'
                 '也不自动派发后续任务。只依据成品和任务要求进行独立验收，不修改文件；'
-                '给出通过/不通过结论和必要证据。不追加旗舰档或低端档复核。\n\n' + brief)
+                '给出通过/不通过结论和必要证据。')
+        if backend == 'dsh':
+            review += '不追加旗舰档或低端档复核。'
+        return review + '\n\n' + brief
     header = base + '你接受旗舰档主模型的任务分派，只执行这份简报，不启动其他模型或重新分配任务。'
-    if speed_priority:
+    if speed_priority and backend == 'dsh':
         return (header +
                 '保留用户与其他执行者的修改。只操作简报允许的文件；需要新权限或关键判断时停止并回报。'
                 '完成后给出结果、实际文件路径、验证证据和未解决事项，交给未参与实现的另一 DSH 会话独立验收，'
@@ -99,23 +145,43 @@ def summary(job_dir: Path) -> dict:
     result['speed_priority'] = speed_priority
     result['phase'] = job.get('phase', 'execute')
     result['final_reviewer'] = job.get('final_reviewer') or (
-        'dsh' if speed_priority
-        else read_workflow_settings().get('final_reviewer') or DEFAULT_REVIEWER
+        'dsh' if speed_priority and job['backend'] == 'dsh'
+        else setting(read_workflow_settings(), 'final_reviewer', DEFAULT_REVIEWER)
     )
+    for key in ('model', 'requested_effort', 'requested_service_tier'):
+        if key in job:
+            result[key] = job[key]
     result.update(state)
     result['job_file'] = str(job_dir / 'job.json')
-    if (job_dir / 'result.txt').exists():
-        result['result_file'] = str(job_dir / 'result.txt')
-        result['result_preview'] = (job_dir / 'result.txt').read_text()[-6000:]
+    if result['status'] == 'completed':
+        result_path = job_dir / 'result.txt'
+        answer = result_path.read_text(encoding='utf-8') if result_path.is_file() else ''
+        if answer.strip():
+            result['result_file'] = str(result_path)
+            result['result_preview'] = answer[-6000:]
+        else:
+            result.update(status='needs_attention', error='回执没有可验收的结果')
     return result
 
 
 def refresh_dsh(job_dir: Path) -> dict:
+    from fcntl import LOCK_EX, flock
+
+    # Polls may overlap. Keep the previous-state check and all writes under one lock.
+    with (job_dir / '.status.lock').open('a') as lock:
+        flock(lock, LOCK_EX)
+        return _refresh_dsh_locked(job_dir)
+
+
+def _refresh_dsh_locked(job_dir: Path) -> dict:
     from dsh_bridge import status
+    previous = json.loads((job_dir / 'status.json').read_text())
+    if previous.get('terminal') or previous['status'] in ('completed', 'failed'):
+        return previous
+
     job = json.loads((job_dir / 'job.json').read_text())
     current = status(job['session_id'])
     # The adapter only reports completion after observing this session's turn.end.
-    previous = json.loads((job_dir / 'status.json').read_text())
     if current['terminal']:
         status_name = 'completed' if current['outcome'] == 'done' else 'failed'
     else:
@@ -123,20 +189,21 @@ def refresh_dsh(job_dir: Path) -> dict:
     state = {**current, 'dsh_status': current['status'], 'status': status_name}
     if previous.get('accepted'):
         state['accepted'] = previous['accepted']
-    result = state.pop('answer', '')
-    if current['terminal']:
-        (job_dir / 'result.txt').write_text(result)
-        os.chmod(job_dir / 'result.txt', 0o600)
+    answer = state.pop('answer', '')
+    if status_name == 'completed':
+        if isinstance(answer, str) and answer.strip():
+            (job_dir / 'result.txt').write_text(answer, encoding='utf-8')
+            os.chmod(job_dir / 'result.txt', 0o600)
+        else:
+            state.update(status='needs_attention', error='DSH 轮次结束但未返回可验收的结果')
     write_json(job_dir / 'status.json', state)
     return state
 
 
 def submit(args):
-    backend = resolve_backend(args)
     if getattr(args, 'multimodal', False):
-        raise ValueError(
-            '多模态任务不能派发给 DSH 或低端档；请交回旗舰档选择支持所需模态的原生执行者'
-        )
+        raise ValueError('多模态任务请交回旗舰档，使用支持所需模态的宿主原生执行者')
+    backend = resolve_backend(args)
     validate_phase(args, backend)
     speed_priority = bool(getattr(args, 'speed_priority', False))
     phase = getattr(args, 'phase', 'execute')
@@ -144,13 +211,15 @@ def submit(args):
     if not cwd.is_dir():
         raise ValueError('cwd 必须是项目目录')
     brief_path = Path(args.brief_file).expanduser().resolve(strict=True)
-    brief = brief_path.read_text().strip()
+    brief = brief_path.read_text(encoding='utf-8').strip()
     if not brief:
         raise ValueError('任务简报为空')
     if len(brief.encode()) > 1024 * 1024:
         raise ValueError('简报超过 1 MiB，请改用必要资料的文件路径')
     settings = read_workflow_settings()
-    reviewer = 'dsh' if speed_priority else settings.get('final_reviewer') or DEFAULT_REVIEWER
+    reviewer = ('dsh' if backend == 'dsh' and speed_priority
+                else setting(settings, 'final_reviewer', DEFAULT_REVIEWER))
+    model_settings = {} if backend == 'dsh' else codex_settings(settings, backend, phase, reviewer)
     title = args.project_title or project_title(cwd)
     job_id = 'cw-' + uuid.uuid4().hex
     base = Path(args.runs_dir).expanduser().resolve() if args.runs_dir else cwd / '.workflow-runs'
@@ -164,34 +233,32 @@ def submit(args):
            'parent_thread_id': os.environ.get('CODEX_THREAD_ID'),
            'sandbox': args.sandbox, 'timeout': args.timeout,
            'session_id': job_id, 'client_message_id': job_id + '-initial',
-           'created_at': time.time()}
+           'created_at': time.time(), **model_settings}
     write_json(job_dir / 'job.json', job)
-    prompt = build_prompt(title, args.task_title, cwd, brief, speed_priority, phase)
-    (job_dir / 'brief.txt').write_text(prompt)
+    prompt = build_prompt(title, args.task_title, cwd, brief, backend, speed_priority, phase)
+    (job_dir / 'brief.txt').write_text(prompt, encoding='utf-8')
     os.chmod(job_dir / 'brief.txt', 0o600)
-    if backend == 'luna':
+    if backend != 'dsh':
         write_json(job_dir / 'status.json', {'status': 'starting'})
-        with (job_dir / 'worker.log').open('a') as log:
-            proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-                                     '_luna-worker', str(job_dir)],
-                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                    start_new_session=True)
+        try:
+            with (job_dir / 'worker.log').open('a') as log:
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+                                  '_codex-worker', str(job_dir)],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True)
+        except OSError as exc:
+            write_json(job_dir / 'status.json', {'status': 'failed', 'error': str(exc)})
     else:
-        from dsh_bridge import discover, submit as dsh_submit
-        catalog = discover()
-        permission = next((item['selectionId'] for item in catalog['permissions']
-                           if item.get('enabled') and
-                           item.get('metadata', {}).get('preset') == args.sandbox), None)
-        if permission is None:
-            raise ValueError('DSH 不支持请求的沙箱权限；未派发任务')
+        from dsh_bridge import SubmissionRejected, submit as dsh_submit
         model = args.dsh_model or settings.get('dsh_model')
         # Persist identifiers before RPC: uncertain delivery is never retried with a new id.
         write_json(job_dir / 'status.json', {'status': 'submitting'})
         try:
             response = dsh_submit(str(cwd), prompt, job_id, job['client_message_id'],
-                                  model=model, permission=permission,
-                                  preset=args.dsh_preset)
+                                  model=model, preset=args.dsh_preset, sandbox=args.sandbox)
             write_json(job_dir / 'status.json', {'status': 'running', 'accepted': response})
+        except SubmissionRejected as exc:
+            write_json(job_dir / 'status.json', {'status': 'failed', 'error': str(exc)})
         except Exception as exc:
             write_json(job_dir / 'status.json', {'status': 'submission_unknown', 'error': str(exc)})
     return summary(job_dir)
@@ -201,32 +268,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('submit')
-    p.add_argument('--backend', choices=['dsh', 'luna'],
-                   help='速度优先可省略（默认 dsh）；普通任务必须显式指定。'
-                        '任务已在 DSH 内发起时可省去本脚本，直接用原生子代理')
+    p.add_argument('--backend', choices=BACKENDS,
+                   help='普通执行须显式指定档位；速度优先执行默认 terra；验收默认 astra')
     p.add_argument('--speed-priority', action='store_true',
-                   help='速度优先：默认派发 DSH（DeepSeek），由未参与实现的另一 DSH 会话独立验收')
+                   help='速度优先执行使用 Terra；显式 DSH 时由另一 DSH 会话独立验收')
     p.add_argument('--multimodal', action='store_true',
-                   help='任务需要实际图片、音频、视频或视觉判断；不能派发给 DSH 或低端档')
+                   help='任务需要图片、音频、视频或视觉判断，应使用宿主原生入口')
     p.add_argument('--phase', choices=['execute', 'review'], default='execute',
-                   help='review 仅允许速度优先 + DSH + read-only')
+                   help='review 强制 read-only；DSH 验收需要同时显式指定 DSH 和速度优先')
     p.add_argument('--cwd', default=str(Path.cwd()))
     p.add_argument('--project-title')
     p.add_argument('--task-title', required=True)
     p.add_argument('--brief-file', required=True)
     p.add_argument('--runs-dir')
     p.add_argument('--sandbox', choices=['read-only', 'workspace-write'], default='read-only',
-                   help='两条派发路径都使用此权限，DSH 按实际 catalog 匹配')
+                   help='指定沙箱权限；DSH 从实时目录匹配权限预设')
     p.add_argument('--timeout', type=int, default=2700)
     p.add_argument('--dsh-model')
     p.add_argument('--dsh-preset')
     p = sub.add_parser('status')
     p.add_argument('--job-file', required=True)
     p = sub.add_parser('discover')
-    sub.add_parser('_luna-worker').add_argument('job_dir')
+    sub.add_parser('_codex-worker', aliases=['_luna-worker']).add_argument('job_dir')
     args = parser.parse_args()
     try:
-        if args.command == '_luna-worker':
+        if args.command in ('_codex-worker', '_luna-worker'):
             from luna_worker import run
             run(Path(args.job_dir))
             return
