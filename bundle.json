@@ -1,7 +1,7 @@
 {
   "name": "agent-workflows",
-  "version": "1.3.0",
-  "snapshot_date": "2026-12-12",
+  "version": "1.4.0",
+  "snapshot_date": "2026-12-15",
   "default_installer": "scripts/install.py",
   "default_install_group": "core",
   "optional_plugin": "optional/superpowers",
@@ -107,5 +107,6 @@
     "project": "templates/project.AGENTS.md"
   },
   "corrections": "docs/corrections/index.md",
-  "offline_check": "scripts/check.py"
+  "offline_check": "scripts/check.py",
+  "update_summary": "日常任务和默认子代理随稳定版切换，当前用 Astra 中强度，Sol 追平后用 xhigh。电脑交互交给 Terra，多模态分析和攻坚交给 Astra。简单重复或赶时间的文本任务改用官方优先的 DSH，每轮先核对上次成果，再由独立的 Astra 或 Sol 验收。仅切换模型和独立验收时另开子代理。"
 }

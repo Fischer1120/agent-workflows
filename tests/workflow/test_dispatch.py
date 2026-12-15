@@ -66,127 +66,207 @@ class DispatchSubmitTests(unittest.TestCase):
     def read_prompt(self, result):
         return (Path(result['job_file']).parent / 'brief.txt').read_text()
 
-    def test_speed_priority_defaults_to_terra_and_astra_reviewer(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            result = self.run_submit(self.args(backend=None, speed_priority=True))
-        job = self.read_job(result)
-        self.assertEqual(job['backend'], 'terra')
-        self.assertIs(job['speed_priority'], True)
-        self.assertEqual(job['phase'], 'execute')
-        self.assertEqual(job['final_reviewer'], 'gpt-6.3-astra')
-        self.assertEqual(job['model'], 'gpt-6.1-terra')
-        self.assertEqual(result['model'], job['model'])
-        self.assertIn('由未参与实现的旗舰档子代理独立验收', self.read_prompt(result))
-        self.assertEqual(self.calls, [])
-        popen.assert_called_once()
+    def test_text_speed_and_repetition_use_dsh_and_independent_review(self):
+        for kind in ('speed_priority', 'simple'):
+            with self.subTest(kind=kind):
+                result = self.run_submit(self.args(backend=None, **{kind: True}))
+                job = self.read_job(result)
+                self.assertEqual(job['backend'], 'dsh')
+                self.assertEqual(job['final_reviewer'], 'gpt-6.3-astra')
+                self.assertEqual(job['review_effort'], 'high')
+                self.assertEqual(job['session_id'], result['job_id'])
+                self.assertIn('由主窗口接收并安排独立验收', self.read_prompt(result))
+                self.assertEqual(self.calls[-1][3]['sandbox'], 'read-only')
+                self.finish(result)
 
-    def test_explicit_speed_priority_dsh_marks_dsh_reviewer(self):
-        result = self.run_submit(self.args(backend='dsh', speed_priority=True))
+    def finish(self, result):
+        directory = Path(result['job_file']).parent
+        with mock.patch.object(dsh_bridge, 'status', return_value=self.answer(result)):
+            state = dispatch.refresh_dsh(directory)
+        dispatch.accept(directory, state['result_sha256'])
 
-        job = self.read_job(result)
-        self.assertEqual(job['backend'], 'dsh')
-        self.assertIs(job['speed_priority'], True)
-        self.assertEqual(job['phase'], 'execute')
-        self.assertEqual(job['final_reviewer'], 'dsh')
-        for key in ('speed_priority', 'phase', 'final_reviewer'):
-            self.assertEqual(result[key], job[key])
-        prompt = self.read_prompt(result)
-        self.assertIn('另一 DSH 会话独立验收', prompt)
-        self.assertIn('未参与实现', prompt)
-        self.assertNotIn('由未参与实现的旗舰档子代理独立验收', prompt)
-        submits = [call for call in self.calls if call[0] == 'submit']
-        self.assertEqual(len(submits), 1)
-        self.assertEqual(submits[0][1], job['session_id'])
-        self.assertEqual(submits[0][3]['sandbox'], 'read-only')
+    @staticmethod
+    def answer(result, answer='done', **overrides):
+        state = dict(sessionId=result['job_id'], status='idle', terminal=True,
+                     outcome='done', turnId='one', answer=answer)
+        state.update(overrides)
+        return state
 
-    def test_ordinary_dsh_keeps_existing_prompt_with_astra_review(self):
-        result = self.run_submit(self.args())
+    def test_daily_context_and_challenge(self):
+        args = self.args(backend=None, command='route')
+        for profile, backend, effort, review_effort in (
+            ('auto','astra','medium','high'), ('sol','sol','xhigh','xhigh')):
+            settings = {'profile':profile}
+            daily = dispatch.route(args, settings)
+            self.assertEqual((daily['backend'],daily['requested_effort']), (backend,effort))
+            self.assertFalse(daily['new_agent'])
+            review = dispatch.route(self.args(backend=None, phase='review', speed_priority=True), settings)
+            self.assertEqual((review['backend'],review['requested_effort']), (backend,review_effort))
+            self.assertTrue(review['new_agent'])
+            hard = dispatch.route(self.args(backend=None, challenge=True),settings)
+            self.assertEqual((hard['backend'],hard['requested_effort']),('astra','xhigh'))
+        with self.assertRaisesRegex(ValueError, '主窗口'):
+            dispatch.submit(self.args(backend='astra'))
+        with self.assertRaises(ValueError):
+            dispatch.submit(self.args(backend='astra',effort='max'))
+        with mock.patch.object(dispatch.subprocess,'Popen'):
+            result = dispatch.submit(self.args(backend='astra',current_model='gpt-6.2-sol',
+                                              challenge=True,effort='max'))
+        self.assertEqual(result['requested_effort'],'max')
 
-        job = self.read_job(result)
-        self.assertEqual(job['backend'], 'dsh')
-        self.assertIs(job['speed_priority'], False)
-        self.assertEqual(job['final_reviewer'], 'gpt-6.3-astra')
-        expected = (f'Codex 项目：测试项目\n子任务：测试子任务\n'
-                    f'共享项目目录：{self.project}\n'
-                    '你接受旗舰档主模型的任务分派，只执行这份简报，不启动其他模型或重新分配任务。'
-                    '保留用户与其他执行者的修改。只操作简报允许的文件；需要新权限或关键判断时停止并回报。'
-                    '完成后给出结果、实际文件路径、验证证据和未解决事项，由未参与实现的旗舰档子代理独立验收。\n\n'
-                    '完成任务。')
-        self.assertEqual(self.read_prompt(result), expected)
-        self.assertEqual(result['final_reviewer'], 'gpt-6.3-astra')
+    def test_native_routes_override_speed_and_never_submit_text(self):
+        for flag, backend in [('computer_use','terra'),('multimodal','astra')]:
+            args = self.args(backend=None,speed_priority=True,simple=True,**{flag:True})
+            route = dispatch.route(args, {'profile':'sol'})
+            self.assertTrue(route['native_only'])
+            self.assertEqual(route['backend'],backend)
+            with self.assertRaisesRegex(ValueError,'原生'):
+                dispatch.submit(args)
+        self.assertEqual(dispatch.route(self.args(backend=None, multimodal=True, effort='high'),
+                                        {})['requested_effort'], 'high')
+        for flags in (dict(multimodal=True,computer_use=True),dict(computer_use=True,phase='review'),
+                      dict(computer_use=True,challenge=True)):
+            with self.assertRaises(ValueError):
+                dispatch.submit(self.args(backend=None,**flags))
+        self.assertFalse(self.runs.exists())
 
-    def test_ordinary_luna_behavior_is_preserved(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            result = dispatch.submit(self.args(backend='luna'))
-
-        job = self.read_job(result)
-        self.assertEqual(job['backend'], 'luna')
-        self.assertIs(job['speed_priority'], False)
-        self.assertEqual(job['final_reviewer'], 'gpt-6.3-astra')
-        self.assertEqual(job['model'], 'gpt-6-luna')
-        self.assertEqual(job['requested_effort'], 'max')
-        self.assertEqual(job['requested_service_tier'], 'fast')
-        self.assertIn('由未参与实现的旗舰档子代理独立验收', self.read_prompt(result))
-        self.assertEqual([call for call in self.calls if call[0] == 'submit'], [])
-        self.assertEqual(popen.call_count, 1)
-        self.assertIn('_codex-worker', popen.call_args.args[0])
-
-    def test_explicit_execution_uses_configured_tier_models(self):
-        settings = {'coordinator': 'custom-coordinator', 'coordinator_effort': 'high',
-                    'medium_model': 'custom-medium', 'fast_model': 'custom-fast'}
-        with mock.patch.object(dispatch, 'read_workflow_settings', return_value=settings), \
-                mock.patch.object(dispatch.subprocess, 'Popen'):
-            for backend, model, effort in [('astra', 'custom-coordinator', 'high'),
-                                           ('sol', 'custom-medium', None),
-                                           ('terra', 'custom-fast', None)]:
-                with self.subTest(backend=backend):
-                    result = self.run_submit(self.args(backend=backend))
-                    job = self.read_job(result)
-                    self.assertEqual(job['model'], model)
-                    self.assertEqual(job['requested_effort'], effort)
-                    self.assertEqual(job['requested_service_tier'], 'default')
-        self.assertEqual(self.calls, [])
-
-    def test_missing_settings_keep_default_reviewer_for_submit_and_old_receipt(self):
-        fake_dispatch_path = self.root / 'dispatch.py'
-        with mock.patch.object(dispatch, '__file__', str(fake_dispatch_path)), \
-                mock.patch.object(dispatch.subprocess, 'Popen'):
-            for backend in dispatch.BACKENDS:
-                with self.subTest(backend=backend):
-                    result = self.run_submit(self.args(backend=backend))
-                    self.assertEqual(result['final_reviewer'], 'gpt-6.3-astra')
-                    job_path = Path(result['job_file'])
-                    job = self.read_job(result)
-                    del job['final_reviewer']
-                    job_path.write_text(json.dumps(job))
-                    self.assertEqual(dispatch.summary(job_path.parent)['final_reviewer'],
-                                     'gpt-6.3-astra')
-
-    def test_legacy_dsh_speed_receipt_keeps_dsh_reviewer(self):
-        result = self.run_submit(self.args(backend='dsh', speed_priority=True))
-        job_path = Path(result['job_file'])
-        job = self.read_job(result)
-        del job['final_reviewer']
-        job_path.write_text(json.dumps(job))
-        self.assertEqual(dispatch.summary(job_path.parent)['final_reviewer'], 'dsh')
-
-    def test_configured_reviewer_is_saved_without_changing_old_receipts(self):
-        fake_dispatch_path = self.root / 'dispatch.py'
-        settings = fake_dispatch_path.with_name('workflow.json')
-        settings.write_text(json.dumps({'final_reviewer': 'gpt-6.2-sol',
-                                        'dsh_model': 'configured-model'}))
-        with mock.patch.object(dispatch, '__file__', str(fake_dispatch_path)), \
-                mock.patch.object(dispatch.subprocess, 'Popen'):
+    def test_missing_settings_and_legacy_receipts(self):
+        with mock.patch.object(dispatch, '__file__', str(self.root/'dispatch.py')):
             result = self.run_submit(self.args())
-            self.assertEqual(self.read_job(result)['final_reviewer'], 'gpt-6.2-sol')
-            self.assertEqual(self.calls[-1][3]['model'], 'configured-model')
-            review = self.run_submit(self.args(backend=None, phase='review'))
-            self.assertEqual(review['model'], 'gpt-6.2-sol')
-            self.assertEqual(review['requested_effort'], 'xhigh')
-            self.assertEqual(review['requested_service_tier'], 'default')
-            settings.write_text('{broken')
-            self.assertEqual(dispatch.summary(Path(result['job_file']).parent)['final_reviewer'],
-                             'gpt-6.2-sol')
+            job = self.read_job(result)
+            del job['final_reviewer']
+            path = Path(result['job_file'])
+            path.write_text(json.dumps(job))
+            self.assertEqual(dispatch.summary(path.parent)['final_reviewer'],'gpt-6.3-astra')
+            job['final_reviewer'] = 'historic'
+            path.write_text(json.dumps(job))
+            self.assertEqual(dispatch.summary(path.parent)['final_reviewer'],'historic')
+
+    def test_configured_pin_and_sol_review(self):
+        with mock.patch.object(dispatch,'read_workflow_settings', return_value={
+                'profile':'sol','dsh_model':'pinned'}), mock.patch.object(dispatch.subprocess,'Popen'):
+            job = self.run_submit(self.args())
+            self.assertEqual(self.calls[-1][3]['model'],'pinned')
+            self.finish(job)
+            review = dispatch.submit(self.args(backend=None,phase='review'))
+            self.assertEqual(review['model'],'gpt-6.2-sol')
+            self.assertEqual(review['requested_effort'],'xhigh')
+
+    def test_rejected_combinations(self):
+        for backend, flags in [('luna',{}),('terra',{}),('astra',{'speed_priority':True}),
+                ('dsh',{'multimodal':True}),('dsh',{'phase':'review','speed_priority':True}),
+                ('sol',{'phase':'review'}),('sol',{'dsh_model':'other'})]:
+            with self.subTest(backend=backend,flags=flags), self.assertRaises(ValueError):
+                dispatch.submit(self.args(backend=backend, **flags))
+        self.assertFalse(self.runs.exists())
+
+    def test_resuming_does_not_redispatch_unknown_submission_or_skip_acceptance(self):
+        with mock.patch.object(dsh_bridge,'submit',side_effect=TimeoutError('unknown')) as send:
+            result = dispatch.submit(self.args())
+            self.assertEqual(result['status'],'submission_unknown')
+            directory = Path(result['job_file']).parent
+            for flags in ({}, {'runs_dir':None}, {'task_title':'changed','backend':'sol'}):
+                self.assertEqual(dispatch.submit(self.args(**flags))['status'],'pending')
+            send.assert_called_once()
+        root = self.project/'.workflow-runs'
+        with mock.patch.object(dsh_bridge,'status',side_effect=dsh_bridge.BridgeError('offline')):
+            self.assertEqual(dispatch.resume(self.project, root)['tasks'][0]['status'],'needs_attention')
+        with mock.patch.object(dsh_bridge, 'status', return_value=self.answer(result)) as poll:
+            ready = dispatch.resume(self.project, root)['tasks'][0]
+            self.assertEqual(ready['status'],'completed')
+            self.assertEqual(Path(ready['result_file']).read_text(),'done')
+            self.assertEqual(dispatch.submit(self.args())['status'],'pending')
+            with self.assertRaises(ValueError):
+                dispatch.accept(directory,'wrong')
+            dispatch.accept(directory, ready['result_sha256'])
+            self.assertEqual(dispatch.resume(self.project,root)['status'],'clear')
+            poll.assert_called_once_with(result['job_id'])
+            Path(ready['result_file']).write_text('replacement')
+            with self.assertRaises(ValueError):
+                dispatch.accept(directory,ready['result_sha256'])
+            self.assertEqual(dispatch.resume(self.project,root)['status'],'clear')
+            self.assertEqual(Path(ready['result_file']).read_text(),'done')
+            self.assertEqual(poll.call_count,2)
+
+    def test_incomplete_cached_answer_requires_verified_original_turn(self):
+        result = self.run_submit(self.args())
+        job_dir = Path(result['job_file']).parent
+        old = dict(sessionId=result['job_id'], turnId='one', status='completed',
+                   outcome='done', terminal=True, snapshotComplete=False)
+        (job_dir/'status.json').write_text(json.dumps(old))
+        body = job_dir/'result.txt'
+        body.write_text('incomplete')
+        with self.assertRaises(ValueError):
+            dispatch.accept(job_dir, dispatch._digest(body))
+        self.assertEqual(dispatch.summary(job_dir)['status'],'needs_attention')
+        with mock.patch.object(dsh_bridge,'status', return_value=self.answer(
+                result,'complete',snapshotComplete=True)) as poll:
+            ready=dispatch.resume(self.project,self.runs)['tasks'][0]
+            poll.assert_called_once_with(result['job_id'])
+        self.assertEqual(body.read_text(),'complete')
+        dispatch.accept(job_dir,ready['result_sha256'])
+        self.assertEqual(dispatch.resume(self.project,self.runs)['status'],'clear')
+
+    def test_legacy_rejection_does_not_block_but_unknown_remains_pending(self):
+        result = self.run_submit(self.args())
+        directory = Path(result['job_file']).parent
+        path = directory/'status.json'
+        with mock.patch.object(dsh_bridge,'status') as poll:
+            path.write_text(json.dumps({'status':'failed','error':'rejected'}))
+            self.assertEqual(dispatch.resume(self.project,self.runs)['status'],'clear')
+            poll.assert_not_called()
+            path.write_text(json.dumps({'status':'submission_unknown','error':'offline'}))
+            self.assertEqual(self.run_submit(self.args())['status'],'pending')
+            self.assertEqual(len(self.calls),1)
+
+    def test_missing_blank_and_damaged_results_are_restored_from_original_session(self):
+        result = self.run_submit(self.args())
+        directory = Path(result['job_file']).parent
+        body = directory/'result.txt'
+        with mock.patch.object(dsh_bridge,'status',return_value=self.answer(result)) as poll:
+            dispatch.refresh_dsh(directory)
+            for problem in ('missing','blank','tampered'):
+                if problem == 'missing':
+                    body.rename(directory/'old-result.txt')
+                else:
+                    body.write_text('  ' if problem=='blank' else 'changed')
+                self.assertEqual(dispatch.submit(self.args())['status'],'pending')
+                self.assertEqual(dispatch.resume(self.project,self.runs)['tasks'][0]['status'],'completed')
+                self.assertEqual(body.read_text(),'done')
+            self.assertEqual(poll.call_count,4)
+            self.assertEqual(len(list(directory.glob('result-*.bak'))),2)
+            body.write_text('preserve')
+            poll.return_value=self.answer(result,'different remote answer')
+            self.assertEqual(dispatch.resume(self.project,self.runs)['tasks'][0]['status'],'needs_attention')
+            self.assertEqual(body.read_text(),'preserve')
+        self.assertEqual(len(self.calls),1)
+
+    def test_overlapping_submissions_only_send_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with mock.patch.object(dsh_bridge,'submit',side_effect=self.fake_submit) as send:
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(dispatch.submit,[self.args(),self.args()]))
+            self.assertEqual(sorted(r['status'] for r in results),['pending','running'])
+            send.assert_called_once()
+
+    def test_late_answer_and_identity_check(self):
+        result = self.run_submit(self.args())
+        directory = Path(result['job_file']).parent
+        (directory/'result.txt').write_text('stale')
+        with mock.patch.object(dsh_bridge,'status',side_effect=[
+            self.answer(result,' ',terminal=False), self.answer(result,'  '),
+            self.answer(result,turnId='another'),self.answer(result,sessionId='another'),
+            self.answer(result,'verified')]) as poll:
+            self.assertEqual(dispatch.refresh_dsh(directory)['status'],'running')
+            self.assertEqual(dispatch.refresh_dsh(directory)['status'],'needs_attention')
+            self.assertNotIn('result_preview',dispatch.summary(directory))
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    dispatch.refresh_dsh(directory)
+            for _ in range(2):
+                self.assertEqual(dispatch.refresh_dsh(directory)['status'],'completed')
+            self.assertEqual(dispatch.summary(directory)['result_preview'],'verified')
+            self.assertEqual(poll.call_count,5)
 
     def test_invalid_settings_leave_no_job_or_backend_call(self):
         fake_dispatch_path = self.root / 'dispatch.py'
@@ -197,57 +277,6 @@ class DispatchSubmitTests(unittest.TestCase):
         self.assertFalse(self.runs.exists())
         self.assertEqual(self.calls, [])
 
-    def test_luna_multimodal_is_rejected_before_worker_starts(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            with self.assertRaisesRegex(ValueError, '交回旗舰档'):
-                self.run_submit(self.args(backend='luna', multimodal=True))
-        popen.assert_not_called()
-        self.assertEqual(self.calls, [])
-        self.assertFalse(self.runs.exists())
-
-    def test_incompatible_tiers_are_rejected_before_any_backend_call(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            for backend, phase, speed in [('luna', 'execute', True),
-                                          ('astra', 'execute', True),
-                                          ('sol', 'execute', True),
-                                          ('sol', 'review', False),
-                                          ('terra', 'review', True),
-                                          ('luna', 'review', False)]:
-                with self.subTest(backend=backend, phase=phase):
-                    with self.assertRaises(ValueError):
-                        self.run_submit(self.args(backend=backend, phase=phase, speed_priority=speed))
-        popen.assert_not_called()
-        self.assertEqual(self.calls, [])
-        self.assertFalse(self.runs.exists())
-
-    def test_dsh_options_never_select_dsh_implicitly(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            with self.assertRaisesRegex(ValueError, '--backend dsh'):
-                self.run_submit(self.args(backend=None, speed_priority=True, dsh_model='dsh-option'))
-        popen.assert_not_called()
-        self.assertEqual(self.calls, [])
-        self.assertFalse(self.runs.exists())
-
-    def test_ordinary_dsh_multimodal_is_rejected_before_read_or_backend(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            with self.assertRaisesRegex(ValueError, '交回旗舰档'):
-                self.run_submit(self.args(multimodal=True, brief_file=str(self.root / 'missing')))
-        self.assertEqual(self.calls, [])
-        popen.assert_not_called()
-        self.assertFalse(self.runs.exists())
-
-    def test_speed_priority_multimodal_rejects_execute_and_review(self):
-        with mock.patch.object(dispatch.subprocess, 'Popen') as popen:
-            for phase in ('execute', 'review'):
-                with self.subTest(phase=phase):
-                    with self.assertRaisesRegex(ValueError, '交回旗舰档'):
-                        self.run_submit(self.args(backend=None, speed_priority=True,
-                                                  phase=phase, multimodal=True,
-                                                  brief_file=str(self.root / 'missing')))
-                    self.assertEqual(self.calls, [])
-                    self.assertFalse(self.runs.exists())
-        popen.assert_not_called()
-
     def test_cli_multimodal_flag_rejects_before_creating_job(self):
         result = subprocess.run(
             [sys.executable, str(Path(dispatch.__file__).resolve()), 'submit',
@@ -255,7 +284,7 @@ class DispatchSubmitTests(unittest.TestCase):
              '--task-title', '测试', '--brief-file', str(self.root / 'missing'),
              '--runs-dir', str(self.runs)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('交回旗舰档', json.loads(result.stderr)['error'])
+        self.assertIn('astra', json.loads(result.stderr)['error'])
         self.assertFalse(self.runs.exists())
 
     def test_dsh_review_without_speed_priority_is_rejected(self):
@@ -280,44 +309,11 @@ class DispatchSubmitTests(unittest.TestCase):
                     self.assertEqual(job['backend'], 'astra')
                     self.assertEqual(job['model'], 'gpt-6.3-astra')
                     self.assertEqual(job['sandbox'], 'read-only')
-                    self.assertEqual(job['requested_effort'], 'xhigh')
+                    self.assertEqual(job['requested_effort'], 'high')
                     self.assertEqual(job['requested_service_tier'], 'default')
                     self.assertIn('只依据成品和任务要求进行独立验收', self.read_prompt(result))
         self.assertEqual(popen.call_count, 2)
         self.assertEqual(self.calls, [])
-
-    def test_explicit_dsh_review_prompt_is_independent(self):
-        result = self.run_submit(self.args(backend='dsh', speed_priority=True,
-                                           phase='review', sandbox='read-only'))
-
-        job = self.read_job(result)
-        self.assertEqual(job['backend'], 'dsh')
-        self.assertIs(job['speed_priority'], True)
-        self.assertEqual(job['phase'], 'review')
-        self.assertEqual(job['final_reviewer'], 'dsh')
-        self.assertEqual(job['sandbox'], 'read-only')
-        prompt = self.read_prompt(result)
-        self.assertIn('通过/不通过', prompt)
-        self.assertIn('不修改文件', prompt)
-        self.assertIn('不追加旗舰档或低端档复核', prompt)
-        self.assertNotIn('Sol 独立验收', prompt)
-        self.assertNotIn('由未参与实现的旗舰档子代理独立验收', prompt)
-
-    def test_two_submits_use_independent_sessions_without_history(self):
-        first = self.run_submit(self.args(backend='dsh', speed_priority=True))
-        second = self.run_submit(self.args(backend='dsh', speed_priority=True,
-                                           phase='review', sandbox='read-only'))
-
-        first_job = self.read_job(first)
-        second_job = self.read_job(second)
-        self.assertNotEqual(first_job['session_id'], second_job['session_id'])
-        self.assertNotEqual(first['job_id'], second['job_id'])
-        submits = [call for call in self.calls if call[0] == 'submit']
-        self.assertEqual(len(submits), 2)
-        self.assertNotEqual(submits[0][1], submits[1][1])
-        second_prompt = self.read_prompt(second)
-        self.assertNotIn(first['job_id'], second_prompt)
-        self.assertNotIn('旗舰档子代理独立验收', second_prompt)
 
     def test_legacy_cli_backend_form_still_works(self):
         argv = ['dispatch.py', 'submit', '--backend', 'dsh', '--cwd', str(self.project),
@@ -349,28 +345,6 @@ class DispatchSubmitTests(unittest.TestCase):
             result = self.run_submit(self.args(backend='sol'))
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['error'], 'launch failed')
-
-    def test_dsh_requires_an_answer_and_does_not_refetch_terminal_result(self):
-        for answer in ('独立验收通过', ' \n '):
-            with self.subTest(answer=answer):
-                result = self.run_submit(self.args(backend='dsh', speed_priority=True, phase='review'))
-                job_dir = Path(result['job_file']).parent
-                previous_result = job_dir / 'result.txt'
-                previous_result.write_text('旧结果', encoding='utf-8')
-                self.assertNotIn('result_preview', dispatch.summary(job_dir))
-                remote = {'status': 'idle', 'terminal': True, 'outcome': 'done', 'answer': answer}
-                with mock.patch.object(dsh_bridge, 'status', return_value=remote) as status:
-                    first = dispatch.refresh_dsh(job_dir)
-                    self.assertEqual(dispatch.refresh_dsh(job_dir), first)
-                status.assert_called_once()
-                result = dispatch.summary(job_dir)
-                if answer.strip():
-                    self.assertEqual(result['status'], 'completed')
-                    self.assertEqual(result['result_preview'], answer)
-                else:
-                    self.assertEqual(result['status'], 'needs_attention')
-                    self.assertNotIn('result_preview', result)
-                    self.assertNotIn('result_file', result)
 
     def test_ordinary_cli_without_backend_still_fails(self):
         argv = ['dispatch.py', 'submit', '--cwd', str(self.project),

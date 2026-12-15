@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '.agents/skills/codex-tiered-workflow/scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".agents/skills/codex-tiered-workflow/scripts"))
 import resolve_models as resolver
 
 
@@ -36,14 +36,18 @@ class ResolverTests(unittest.TestCase):
 
     def test_preview_pins_and_fixed_fast_models(self):
         original = self.settings.read_bytes()
-        self.assertEqual(resolver.run(self.settings), dict(astra='gpt-6.4-astra',
-                         sol='gpt-6.10-sol', terra='gpt-6.1-terra', luna='gpt-6-luna'))
+        info = resolver.run(self.settings)
+        self.assertEqual(info['astra'],'gpt-6.4-astra')
+        self.assertEqual(info['sol'],'gpt-6.10-sol')
+        self.assertEqual(info['terra'],'gpt-6.1-terra')
+        self.assertEqual(info['active_profile'],'sol')
+        self.assertNotIn('luna',info)
         self.assertEqual(self.settings.read_bytes(), original)
         self.data['pinned_models'] = {'astra': 'gpt-6.3-astra'}
         self.settings.write_text(json.dumps(self.data))
         resolver.run(self.settings, apply=True)
         result = json.loads(self.settings.read_bytes())
-        self.assertEqual(result['coordinator'], 'gpt-6.3-astra')
+        self.assertEqual(result['astra_model'], 'gpt-6.3-astra')
         self.assertEqual(result['medium_model'], 'gpt-6.10-sol')
         self.assertEqual(self.config.read_bytes(), self.original)
 
@@ -66,8 +70,14 @@ class ResolverTests(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 11), 'Global TOML sync requires Python 3.11+')
     def test_global_upgrade_and_second_run_is_noop(self):
         resolver.run(self.settings, self.config, True)
-        self.assertEqual(self.config.read_bytes(), self.original.replace(
-            b'6.3-astra', b'6.4-astra', 1).replace(b'6.2-sol', b'6.10-sol'))
+        import tomllib
+        config = tomllib.loads(self.config.read_text())
+        self.assertEqual(config['model'], 'gpt-6.10-sol')
+        self.assertEqual(config['model_reasoning_effort'], 'xhigh')
+        self.assertEqual(config['agents']['default_subagent_model'], config['model'])
+        self.assertEqual(config['agents']['default_subagent_reasoning_effort'], 'xhigh')
+        self.assertIn(b'# keep\r\n',self.config.read_bytes())
+        self.assertEqual(config['profiles']['other']['model'],'gpt-6.3-astra')
         result = json.loads(self.settings.read_bytes())
         self.assertEqual(result['coordinator'], result['final_reviewer'])
         self.assertEqual(result['dsh_model'], 'local-choice')
@@ -78,13 +88,13 @@ class ResolverTests(unittest.TestCase):
     @unittest.skipIf(sys.version_info < (3, 11), 'Global TOML sync requires Python 3.11+')
     def test_explicit_migration_and_provider_guard(self):
         sol = self.original.replace(b'6.3-astra', b'6.2-sol', 1)
-        for raw, migrate in [(sol, False), (b'model_provider="other"\n' + sol, True)]:
+        for raw in [sol.replace(b'6.2-sol',b'other'), b'model_provider="other"\n' + sol]:
             self.config.write_bytes(raw)
             with self.assertRaises(ValueError):
-                resolver.run(self.settings, self.config, True, migrate)
+                resolver.run(self.settings, self.config, True, 'astra')
             self.assertEqual(self.config.read_bytes(), raw)
         self.config.write_bytes(sol)
-        resolver.run(self.settings, self.config, True, True)
+        resolver.run(self.settings, self.config, True, 'astra')
         self.assertIn(b'gpt-6.4-astra', self.config.read_bytes())
 
     @unittest.skipIf(sys.version_info < (3, 11), 'Global TOML sync requires Python 3.11+')
@@ -100,3 +110,25 @@ class ResolverTests(unittest.TestCase):
             resolver.run(self.settings, self.config, True)
         self.assertEqual(self.config.read_bytes(), self.original)
         self.assertEqual(self.settings.read_bytes(), original)
+
+    def test_auto_tie_manual_and_astra_returns(self):
+        values = dict(astra='gpt-6.3-astra',sol='gpt-6.2-sol',terra='gpt-6.1-terra')
+        for profile, active, effort in [('auto','astra','medium'),('sol','sol','xhigh')]:
+            plan = resolver.plan(values,profile)
+            self.assertEqual(plan['active_profile'], active)
+            self.assertEqual(plan['coordinator_effort'], effort)
+            self.assertEqual(plan['default_subagent_reasoning_effort'], effort)
+        values['sol']='gpt-6.3-sol'
+        self.assertEqual(resolver.plan(values)['active_profile'],'sol')
+        values['astra']='gpt-6.4-astra'
+        self.assertEqual(resolver.plan(values)['active_profile'],'astra')
+
+    @unittest.skipIf(sys.version_info < (3,11),'Global TOML sync requires Python 3.11+')
+    def test_profile_persists_and_can_return_to_auto(self):
+        self.config.write_text('model="gpt-6.2-sol"\nmodel_reasoning_effort="max"\n[agents]')
+        for profile, expected in [('astra','astra'),(None,'astra'),('auto','sol')]:
+            result=resolver.run(self.settings,self.config,True,profile)
+            self.assertEqual(result['active_profile'],expected)
+            self.assertEqual(result['review_effort'],'high' if expected=='astra' else 'xhigh')
+        resolver.run(self.settings,self.config,True,official=True)
+        self.assertIsNone(json.loads(self.settings.read_bytes())['dsh_model'])

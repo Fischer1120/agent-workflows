@@ -291,7 +291,7 @@ class ProjectInstallTests(InstallerTestBase):
         )
         self.assertIsNone(workflow['dsh_model'])
         self.assertIsNone(workflow['dsh_model_name'])
-        self.assertEqual(workflow['luna_model'], 'gpt-6-luna')
+        self.assertEqual(workflow['coordinator_effort'], 'medium')
 
         expected_files = sum(len(source_skill_files(name)) for name in SKILL_NAMES)
         expected_files += 1  # project AGENTS.md
@@ -330,6 +330,23 @@ class ProjectInstallTests(InstallerTestBase):
         self.assertEqual(outside.read_text(encoding='utf-8'), '不要覆盖\n')
         self.assertFalse((self.project / '.agents').exists())
         self.assertFalse((self.project / 'AGENTS.md').exists())
+
+    def test_update_summary_once_only_after_successful_upgrade(self):
+        self.assertNotIn('update_summary',self.install_project())
+        path = self.project/'.agents/skills/codex-tiered-workflow/scripts/workflow.json'
+        for previous in ('1.3.0', None):
+            old = json.loads(path.read_bytes())
+            if previous:
+                old['bundle_version'] = previous
+            else:
+                old.pop('bundle_version')
+            path.write_text(json.dumps(old))
+            preview = parse_json(run_cli('--project', self.project))
+            self.assertNotIn('update_summary',preview)
+            installed = self.install_project()
+            self.assertIn(installed['workflow_json']['version'], installed['update_summary'])
+            self.assertIn('DSH', installed['update_summary'])
+            self.assertNotIn('update_summary',self.install_project())
 
     def test_install_is_idempotent(self):
         self.install_project()
@@ -811,7 +828,7 @@ class GlobalInstallTests(InstallerTestBase):
         self.assertIsNone(updated['dsh_model_name'])
         self.assertIsNone(updated['dsh_provider'])
         self.assertEqual(updated['deployment_note'], '保留我')
-        self.assertEqual(updated['luna_model'], 'gpt-6-luna')
+        self.assertEqual(updated['review_effort'], 'high')
         self.assertTrue(payload['workflow_json']['dsh_model_changed'])
         self.assertEqual(payload['workflow_json']['dsh_model'], 'sel-new')
         backups = self.backup_dirs(self.records_root)

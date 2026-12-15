@@ -42,11 +42,12 @@ class FakeAppServer:
         self.closed = True
 
 
-class LunaWorkerTests(unittest.TestCase):
+class CodexWorkerTests(unittest.TestCase):
     def make_job(self, root, **overrides):
         root = Path(root)
         self.cwd = str(root)
-        job = {"cwd": str(root), "sandbox": "workspace-write", "timeout": 1}
+        job = {"backend":"sol", "model":"gpt-6.2-sol", "requested_effort":"xhigh",
+               "requested_service_tier":"default", "cwd": str(root), "sandbox": "workspace-write", "timeout": 1}
         job.update(overrides)
         (root / "job.json").write_text(json.dumps(job))
         (root / "brief.txt").write_text("Complete the small task.")
@@ -54,8 +55,8 @@ class LunaWorkerTests(unittest.TestCase):
 
     def thread_response(self, service_tier):
         return {
-            "model": "gpt-6-luna",
-            "reasoningEffort": "max",
+            "model": "gpt-6.2-sol",
+            "reasoningEffort": "xhigh",
             "serviceTier": service_tier,
             "cwd": self.cwd,
             "sandbox": {"type": "workspaceWrite"},
@@ -75,14 +76,14 @@ class LunaWorkerTests(unittest.TestCase):
 
     def make_review(self, root, **overrides):
         settings = {"backend": "astra", "phase": "review", "sandbox": "read-only",
-                    "model": "custom-reviewer", "final_reviewer": "custom-reviewer",
-                    "requested_effort": "xhigh", "requested_service_tier": "default"}
+                    "model": "gpt-6.3-astra", "final_reviewer": "gpt-6.3-astra",
+                    "requested_effort": "high", "requested_service_tier": "default"}
         settings.update(overrides)
         return self.make_job(root, **settings)
 
     def review_response(self, **overrides):
         response = self.thread_response("default")
-        response.update(model="custom-reviewer", reasoningEffort="xhigh",
+        response.update(model="gpt-6.3-astra", reasoningEffort="high",
                         sandbox={"type": "readOnly"}, approvalPolicy="never")
         response.update(overrides)
         return response
@@ -96,33 +97,33 @@ class LunaWorkerTests(unittest.TestCase):
         return {"method": "turn/completed", "params": {
             "threadId": "thread-1", "turn": {"id": "turn-1", "status": status}}}
 
-    def test_default_service_tier_fails_before_turn_start(self):
+    def test_priority_service_tier_fails_before_turn_start(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
-            server = FakeAppServer(self.thread_response("default"))
+            server = FakeAppServer(self.thread_response("priority"))
 
             self.run_with_server(temp_dir, server)
 
             status = self.read_status(temp_dir)
             self.assertEqual(status["status"], "failed")
-            self.assertEqual(status["effective"]["serviceTier"], "default")
+            self.assertEqual(status["effective"]["serviceTier"], "priority")
             self.assertTrue(status["error"])
             self.assertIn("thread/start", [method for method, _ in server.calls])
             self.assertNotIn("turn/start", [method for method, _ in server.calls])
             self.assertTrue(server.closed)
 
-    def test_priority_tier_agent_message_and_completed_turn_save_result(self):
+    def test_default_tier_agent_message_and_completed_turn_save_result(self):
         events = [self.message("Task result"), self.completed()]
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
-            server = FakeAppServer(self.thread_response("priority"), events)
+            server = FakeAppServer(self.thread_response("default"), events)
 
             self.run_with_server(temp_dir, server)
 
             status = self.read_status(temp_dir)
-            self.assertEqual(status["effective"]["model"], "gpt-6-luna")
-            self.assertEqual(status["effective"]["reasoningEffort"], "max")
-            self.assertEqual(status["effective"]["serviceTier"], "priority")
+            self.assertEqual(status["effective"]["model"], "gpt-6.2-sol")
+            self.assertEqual(status["effective"]["reasoningEffort"], "xhigh")
+            self.assertEqual(status["effective"]["serviceTier"], "default")
             self.assertEqual(status["status"], "completed")
             self.assertEqual(status["turn_status"], "completed")
             self.assertEqual((Path(temp_dir) / "result.txt").read_text(), "Task result\n")
@@ -140,18 +141,18 @@ class LunaWorkerTests(unittest.TestCase):
             ])
 
             self.assertEqual(self.run_with_server(temp_dir, server),
-                             (self.cwd, "custom-reviewer", "xhigh", "default"))
+                             (self.cwd, "gpt-6.3-astra", "high", "default"))
 
             requests = dict(server.calls)
             start = requests["thread/start"]
-            self.assertEqual(start["model"], "custom-reviewer")
+            self.assertEqual(start["model"], "gpt-6.3-astra")
             self.assertEqual(start["sandbox"], "read-only")
             self.assertEqual(start["serviceTier"], "default")
             self.assertEqual(start["approvalPolicy"], "never")
             self.assertTrue(start["ephemeral"])
             self.assertFalse(start["config"]["features.fast_mode"])
             self.assertFalse(start["config"]["features.multi_agent"])
-            self.assertEqual(start["config"]["model_reasoning_effort"], "xhigh")
+            self.assertEqual(start["config"]["model_reasoning_effort"], "high")
             self.assertEqual(requests["turn/start"], {
                 "threadId": "thread-1",
                 "input": [{"type": "text", "text": "Complete the small task."}],
@@ -162,7 +163,7 @@ class LunaWorkerTests(unittest.TestCase):
     def test_review_mismatches_fail_before_sending_brief(self):
         for response_field, value in {
             "model": "gpt-6.2-sol",
-            "reasoningEffort": "high",
+            "reasoningEffort": "xhigh",
             "serviceTier": "priority",
             "sandbox": {"type": "workspaceWrite"},
             "approvalPolicy": "on-request",
@@ -178,6 +179,16 @@ class LunaWorkerTests(unittest.TestCase):
                 self.assertEqual(status["effective"][response_field], value)
                 self.assertNotIn("turn/start", dict(server.calls))
                 self.assertFalse((Path(temp_dir) / "result.txt").exists())
+
+    def test_sol_review(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            model = "gpt-6.2-sol"
+            self.make_review(temp_dir, backend="sol", model=model, final_reviewer=model,
+                             requested_effort="xhigh")
+            server = FakeAppServer(self.review_response(model=model, reasoningEffort="xhigh"),
+                                   [self.message("passed"), self.completed()])
+            self.run_with_server(temp_dir, server)
+            self.assertEqual(self.read_status(temp_dir)["status"], "completed")
 
     def test_tampered_review_job_cannot_start_a_writable_worker(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -207,7 +218,7 @@ class LunaWorkerTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
-            server = FakeAppServer(self.thread_response("priority"), [permission_request])
+            server = FakeAppServer(self.thread_response("default"), [permission_request])
 
             self.run_with_server(temp_dir, server)
 
@@ -220,7 +231,7 @@ class LunaWorkerTests(unittest.TestCase):
     def test_broader_sandbox_is_rejected_before_task(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
-            response = self.thread_response("priority")
+            response = self.thread_response("default")
             response["sandbox"] = {"type": "dangerFullAccess"}
             server = FakeAppServer(response)
             self.run_with_server(temp_dir, server)
@@ -230,7 +241,7 @@ class LunaWorkerTests(unittest.TestCase):
     def test_wrong_project_is_rejected_before_task(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             self.make_job(temp_dir)
-            response = self.thread_response("priority")
+            response = self.thread_response("default")
             response["cwd"] = str(Path(temp_dir).parent)
             server = FakeAppServer(response)
             self.run_with_server(temp_dir, server)

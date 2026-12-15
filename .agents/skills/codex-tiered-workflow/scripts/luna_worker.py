@@ -11,8 +11,6 @@ import threading
 import time
 
 
-LUNA_DEFAULTS = {'model': 'gpt-6-luna', 'requested_effort': 'max',
-                 'requested_service_tier': 'fast'}
 SANDBOX_TYPES = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite'}
 
 
@@ -91,9 +89,9 @@ class AppServer:
 
 def run(job_dir: Path):
     job = json.loads((job_dir / 'job.json').read_text())
-    backend = job.get('backend', 'luna')
-    requested = {key: job.get(key, default if backend == 'luna' else None)
-                 for key, default in LUNA_DEFAULTS.items()}
+    backend = job.get('backend')
+    requested = {key: job.get(key) for key in
+                 ('model', 'requested_effort', 'requested_service_tier')}
     model = requested['model']
     effort = requested['requested_effort']
     service_tier = requested['requested_service_tier']
@@ -104,12 +102,14 @@ def run(job_dir: Path):
     write_json(job_dir / 'status.json', state)
     server = None
     try:
-        if review and (backend != 'astra' or job['sandbox'] != 'read-only'
-                       or model != job.get('final_reviewer') or not effort):
+        if review and (backend not in ('astra', 'sol') or job['sandbox'] != 'read-only'
+                       or model != job.get('final_reviewer')
+                       or not model.endswith('-' + backend)
+                       or effort != ('high' if backend == 'astra' else 'xhigh')):
             raise RuntimeError('独立验收必须使用指定的审查模型、推理强度和只读沙箱')
-        if backend == 'luna' and (effort != 'max' or service_tier != 'fast'):
-            raise RuntimeError('Luna 派发需要 max 推理强度和 Fast 服务档')
-        if backend != 'luna' and service_tier != 'default':
+        if backend not in ('astra', 'sol') or not model.endswith('-' + backend):
+            raise RuntimeError('文本 worker 仅支持 Astra 或 Sol')
+        if service_tier != 'default':
             raise RuntimeError('此派发路径需要默认服务档')
         expected_sandbox = SANDBOX_TYPES[job['sandbox']]
         server = AppServer(job['cwd'], model, effort, service_tier)

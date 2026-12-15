@@ -19,7 +19,9 @@ class FakeBridge:
     def __init__(self, models=None, items=None, status="idle", behavior=None):
         self.calls = []
         self.models = models if models is not None else [
-            {"selectionId": "model-live", "enabled": True, "reasoningItems": []}]
+            {"selectionId": "model-live", "enabled": True,
+             "metadata": {"provider":"deepseek-account", "model":"deepseek-flash",
+                          "modelName":"DeepSeek-V4.1-Flash"}, "reasoningItems": []}]
         self.items = items or []
         self.state = status
         self.behavior = behavior
@@ -118,10 +120,81 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(payload["selections"]["permission"], "confined")
             self.assertEqual(payload["agentPreset"], "standard")
 
+    def test_official_flash_precedes_provider_default_and_rejects_unknowns(self):
+        def model(key,provider,name,**more):
+            return dict(selectionId=key,enabled=True,metadata=dict(provider=provider,model=name),**more)
+        third = model("third","example","deepseek-v4.1-flash-1017",default=True)
+        alias = model("alias","deepseek-account","deepseek-v4.1-flash-1017")
+        exact = model("exact","deepseek","deepseek-v4.1-flash-1214")
+        self.assertEqual(bridge._model([third,alias],None),"alias")
+        self.assertEqual(bridge._model([alias,third,exact],None),"exact")
+        self.assertEqual(bridge._model([alias,third],"third"),"third")
+        for entries in ([third],[dict(exact,enabled=False)], [exact,exact],
+                        [model("other","deepseek-account","deepseek-flash")]):
+            with self.assertRaises(bridge.BridgeError):
+                bridge._model(entries,None)
+
+    def test_official_short_names_and_display_versions(self):
+        def entry(key, model, label):
+            return dict(selectionId=key, enabled=True, metadata=dict(
+                provider="deepseek-account", model=model, modelName=label))
+        for alias in (entry("alias","v4.1f1017","Flash"),
+                      entry("alias","deepseek-flash","DeepSeek-V4.1-Flash-1017"),
+                      entry("alias","deepseek-v4.1-flash-1017","DeepSeek-V4.1-Flash")):
+            self.assertEqual(bridge._model([alias],None),"alias")
+            for exact in (entry("exact","deepseek-flash","DeepSeek-V4.1-Flash-1214"),
+                          entry("exact","v4.1f1214","Flash"),
+                          entry("exact","deepseek-flash","v4.1f1214")):
+                self.assertEqual(bridge._model([alias, exact],None),"exact")
+
+    def test_state_and_every_snapshot_page_must_match_identity(self):
+        replies = [dict(status="idle"), dict(items=[],nextCursor="a"),
+                   dict(items=[],nextCursor="b"), dict(items=[],snapshotComplete=True)]
+        for index in range(len(replies)):
+            for field in ("sessionId","externalSessionId"):
+                with self.subTest(index=index,field=field), patch.object(bridge,"_Client") as client:
+                    bad = replies.copy()
+                    bad[index] = {**bad[index], field:"other"}
+                    client.return_value.__enter__.return_value.call.side_effect = bad
+                    with self.assertRaisesRegex(bridge.BridgeError,"identity"):
+                        bridge.status("task")
+
+    def test_cursorless_tail_is_refetched_without_limit_in_same_session(self):
+        events = [item(1,"turn.start"), item(2,"message","assistant","answer"),item(3,"turn.end")]
+        with patch.object(bridge,"_Client") as client:
+            rpc = client.return_value.__enter__.return_value.call
+            rpc.side_effect = [dict(status="idle"),
+                               dict(items=events[1:],snapshotComplete=False,metadata={"totalItems":2}),
+                               dict(items=events,snapshotComplete=True)]
+            result=bridge.status("task",limit=2)
+            self.assertEqual(result["answer"],"answer")
+            self.assertTrue(result["terminal"])
+            self.assertEqual(rpc.call_args.args, ("session.getSnapshot",bridge._session("task")))
+
+    def test_incomplete_last_page_is_not_a_result(self):
+        events = [item(1,"turn.start"), item(2,"message","assistant","answer"),item(3,"turn.end")]
+        for complete in (True,False):
+            with patch.object(bridge,"_Client") as client:
+                client.return_value.__enter__.return_value.call.side_effect = [
+                    dict(status="idle"),dict(items=events[:1],snapshotComplete=False,nextCursor="a"),
+                    dict(items=events[1:],snapshotComplete=complete)]
+                state = bridge.status("task")
+                self.assertEqual(state["terminal"],complete)
+                self.assertEqual(state["answer"],"answer" if complete else "")
+
+    def test_followup_does_not_replace_original_dispatch_result(self):
+        items = [item(1,"turn.start"), item(2,"turn.end"), item(3,"turn.start",turn="second"),
+                 item(4,"message","assistant","other",turn="second"),item(5,"turn.end",turn="second")]
+        with FakeBridge(items=items) as fake:
+            result = bridge.status("task",endpoint_path=fake.endpoint)
+            self.assertFalse(result["terminal"])
+            self.assertTrue(result["needsAttention"])
+            self.assertFalse(result["answer"])
+
     def test_ambiguous_model_does_not_submit(self):
         models = [{"selectionId": value, "enabled": True} for value in ("one", "two")]
         with FakeBridge(models=models) as fake:
-            with self.assertRaisesRegex(bridge.BridgeError, "multiple models"):
+            with self.assertRaisesRegex(bridge.BridgeError, "Official DeepSeek"):
                 bridge.submit(fake.directory.name, "Task", "task", "message", endpoint_path=fake.endpoint)
             self.assertFalse(any(method == "session.createAndStart" for method, _ in fake.calls))
             bridge.submit(fake.directory.name, "Task", "task", "message", model="two", endpoint_path=fake.endpoint)

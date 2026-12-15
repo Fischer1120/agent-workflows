@@ -48,6 +48,10 @@ brief.txt
 *-brief.txt
 job.json
 status.json
+acceptance.json
+dsh-cw-*.json
+.dispatch.lock
+.status.lock
 result.txt
 *receipt.json
 .workflow-backups/

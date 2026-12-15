@@ -1,7 +1,7 @@
 interface:
   display_name: "分层协作"
-  short_description: "Astra 统筹和独立验收，Sol 处理中等任务，Terra 快速响应，Luna 处理简单步骤"
-  default_prompt: "使用 $codex-tiered-workflow 核对权限和模态，再按 Astra、Sol、Terra、Luna 四档分工。独立验收成品，每次更新复核问题记录和公开范围。"
+  short_description: "日常沿用主窗口，Terra 操作电脑，Astra 查看素材，DSH 快速执行并回传成果"
+  default_prompt: "使用 $codex-tiered-workflow 先收取 DSH 成果，核对权限与模态，仅为模型切换或独立验收开启子代理。"
 
 policy:
   allow_implicit_invocation: true

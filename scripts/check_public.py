@@ -194,6 +194,8 @@ def check_release(docs):
     bundle = json.loads(docs['bundle.json'])
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or bundle.get('version') != version:
         raise RuntimeError('VERSION and bundle.json must name the same release.')
+    if not isinstance(bundle.get('update_summary'), str) or not bundle['update_summary'].strip():
+        raise RuntimeError('Missing user-facing update summary for the current release.')
     changelog = docs['CHANGELOG.md'].decode('utf-8').splitlines()
     if f"## {version} - {bundle.get('snapshot_date')}" not in changelog:
         raise RuntimeError('Missing dated changelog entry for the current release.')

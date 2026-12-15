@@ -41,8 +41,11 @@ class ReleaseTests(unittest.TestCase):
         skill = ROOT / '.agents/skills/codex-tiered-workflow'
         roles = json.loads((skill / 'scripts/workflow.json').read_bytes())
         self.assertEqual(roles['coordinator'], roles['final_reviewer'])
+        self.assertEqual(roles['bundle_version'],(ROOT/'VERSION').read_text().strip())
+        self.assertEqual(roles['coordinator_effort'],'medium')
+        self.assertEqual(roles['review_effort'],'high')
         for doc in (ROOT / 'AGENTS.md', ROOT / 'templates/global.AGENTS.md',
                     ROOT / 'templates/project.AGENTS.md', skill / 'SKILL.md'):
             text = doc.read_text(encoding='utf-8')
-            for key in ('coordinator', 'medium_model', 'fast_model', 'luna_model'):
+            for key in ('coordinator', 'medium_model', 'fast_model'):
                 self.assertIn(roles[key], text)

@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](#环境要求)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Astra 负责主窗口和独立验收，Sol 处理中等复杂度的工作，Terra 负责快速响应，Luna 处理简单重复的步骤。项目安装和全局安装共用一套分工、权限和排错规则。
+日常工作留在主窗口。稳定版更新后，工作流可以在 Astra 和 Sol 之间切换。Terra 操作电脑，Astra 判断多模态内容，DSH 处理简单重复或速度优先的文本任务。
 
 [快速开始](#快速开始) · [工作流](#工作流) · [技能与组件](#技能与组件) · [排错案例](docs/workflow-cases.md) · [验证](#验证)
 
@@ -56,25 +56,33 @@ python3 scripts/install.py --global --apply
 
 ## 工作流
 
-| 任务 | 默认模型 | 例子 |
+| 工作 | 自动方案 | 执行条件 |
 | --- | --- | --- |
-| 主窗口和独立验收 | Astra · `gpt-6.3-astra` | 设计、架构取舍、复杂排查，另开只读会话验收 |
-| 中等复杂度 | Sol · `gpt-6.2-sol` | 模块实现、跨文件调试、集成测试 |
-| 快速处理 | Terra · `gpt-6.1-terra` | 定位局部问题、处理范围清楚的紧急修改 |
-| 简单任务 | Luna · `gpt-6-luna` | 批量替换、固定规则核对，使用 max 和 Fast |
+| 日常工作和默认子代理 | Astra medium 或 Sol xhigh | Astra 领先时用 Astra，Sol 追平或超过时用 Sol |
+| 电脑操控 | Terra | 在原生入口识别界面并操作电脑 |
+| 多模态 | Astra | 直接查看图片、音视频和渲染成品，按复杂度调整强度 |
+| 攻坚 | Astra xhigh 或更高 | 复杂架构决策、高风险判断、疑难排查 |
+| 简单重复或速度优先 | DSH | 只传允许共享的文本材料，优先官方 DeepSeek V4.1 Flash |
+| 独立验收 | Astra high 或 Sol xhigh | 只读，未参与实现。多模态验收用 Astra high |
 
-优先用宿主原生功能。先确认权限和工具，再按判断难度分配。图片、音视频和渲染检查需要具备相应能力的原生执行者。赶时间时可以并行处理互不依赖的步骤，关键决策仍由 Astra 负责。
+同一模型的工作沿用主窗口。仅在需要切换模型或独立验收时另开子代理。混合任务分步处理，例如 Terra 操作软件并取得截图，Astra 核对截图里的成品。
 
-### 配置与派发
+### 每轮先查 DSH 回执
 
-安装器保留 Codex 的 `config.toml`。在已安装的项目根目录运行以下命令，核对本机目录并查看脚本参数。
+在项目根目录执行以下命令。全局安装时将目录替换为已安装的技能路径。
 
 ```sh
-python3 .agents/skills/codex-tiered-workflow/scripts/resolve_models.py
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --help
+wf=.agents/skills/codex-tiered-workflow/scripts
+python3 "$wf/dispatch.py" resume --cwd "$PWD"
+python3 "$wf/resolve_models.py"
+python3 "$wf/dispatch.py" route
 ```
 
-普通执行显式指定 `--backend astra|sol|terra|luna` 中的一项。快速执行用 `--speed-priority`，独立验收用 `--phase review`。从旧版升级时，仍要使用 DSH 的调用方须显式添加 `--backend dsh`。默认流程无需 DeepSeek 凭据。模型同步、固定版本和完整示例见[部署说明](docs/deployment.md)。
+未收到同轮完整答复时继续查询原任务。读完结果并核对产物后确认收件，再继续后续工作。手动切换方案、回执确认和官方渠道选择见[部署说明](docs/deployment.md)。
+
+### 从 GitHub 更新
+
+在仓库运行 `git pull --ff-only`，再按原安装范围预览并执行安装。成功升级后，安装器会在 JSON 开头返回一段 `update_summary`。由助手操作时，助手会在当前对话告知本次变化。首次安装、预览和重复安装同一版本不会触发升级通知。
 
 ## 技能与组件
 

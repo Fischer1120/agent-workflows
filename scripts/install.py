@@ -511,6 +511,15 @@ def plan_workflow_json(target: Path, existing, selection_id):
                 data[key] = defaults[key]
             if data.get('challenge_model') in ('gpt-6-astra', 'gpt-6.2-astra'):
                 data.pop('challenge_model')
+        if 'profile' not in current and data.get('coordinator_effort') == 'xhigh':
+            data['coordinator_effort'] = defaults['coordinator_effort']
+        if 'astra_model' not in current and str(data.get('coordinator')).endswith('-astra'):
+            data['astra_model'] = data['coordinator']
+            data['default_subagent_model'] = data['coordinator']
+    bundle = json.loads(read_text(SOURCE_ROOT / 'bundle.json', '版本说明'))
+    version = bundle['version']
+    previous_version = current.get('bundle_version') if current is not None else None
+    data['bundle_version'] = version
     previous_model = current.get('dsh_model') if current else None
     if selection_id is not None:
         data['dsh_model'] = selection_id
@@ -525,6 +534,11 @@ def plan_workflow_json(target: Path, existing, selection_id):
             'update' if existing is not None else 'create'
         ),
         'dsh_model': data.get('dsh_model'),
+        'previous_version': previous_version,
+        'version': version,
+        'upgrading': current is not None and (previous_version is None or (
+            isinstance(previous_version, str) and re.fullmatch(r'\d+\.\d+\.\d+', previous_version)
+            and tuple(map(int, previous_version.split('.'))) < tuple(map(int, version.split('.'))))),
         'dsh_model_name': data.get('dsh_model_name'),
         'dsh_provider': data.get('dsh_provider'),
         'dsh_model_changed': model_changed,
@@ -898,7 +912,16 @@ def write_backups(backup_base: Path, ops) -> dict:
 
 
 def apply_plan(plan) -> dict:
-    ops = plan['_ops']
+    # Commit the version marker last. A failed copy must not suppress the next notice.
+    ops = sorted(plan['_ops'], key=lambda op: op['kind'] == 'workflow')
+    workflow = plan['workflow_json']
+    notice = None
+    if workflow['upgrading']:
+        bundle = json.loads(read_text(SOURCE_ROOT / 'bundle.json', '版本说明'))
+        message = bundle.get('update_summary')
+        if not isinstance(message, str) or not message.strip() or bundle.get('version') != workflow['version']:
+            raise InstallError('版本摘要缺失或版本已变化，请重新预览')
+        notice = f"工作流已更新至 {workflow['version']}。{message.strip()}"
     # Re-check every planned target before creating a backup or writing a file.
     for op in ops:
         _check_unchanged_since_plan(op)
@@ -923,11 +946,16 @@ def apply_plan(plan) -> dict:
         )
         if not evidence['unchanged']:
             plan['warnings'].append('config.toml 在安装期间发生变化；安装器未写入该文件')
+    if notice and ops:
+        plan['update_summary'] = notice
     return plan
 
 
 def public_payload(plan) -> dict:
-    return {key: value for key, value in plan.items() if not key.startswith('_')}
+    payload = {key: value for key, value in plan.items() if not key.startswith('_')}
+    if 'update_summary' in payload:
+        return {'update_summary': payload.pop('update_summary'), **payload}
+    return payload
 
 
 # ---------------------------------------------------------------------------

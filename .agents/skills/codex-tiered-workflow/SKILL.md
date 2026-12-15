@@ -15,60 +15,53 @@ description: Use when allocating tasks across model tiers or agent hosts, initia
 
 主窗口或执行者遇到报错、异常、返工、用户纠正，或准备重新实现已有方法时，必须先用该技能查询，再尝试新的解决办法。阅读命中条目全文，核对范围、环境、版本与权限，最小复验适用且已验证的方案后优先复用。没有匹配或方案不适用时再正常排查，并保留必要的原始问题与验证回执，供最终检查回顾；无需为没有实际问题的任务编造条目。
 
-## 四档分工
+## 每轮先收取 DSH 成果
 
-| 档位 | 当前参考 | 适用任务 |
-| --- | --- | --- |
-| 主力 Astra | `gpt-6.3-astra` | 需求、验收标准、前端设计、架构、权限判断、复杂排查和结果整合 |
-| 中等 Sol | `gpt-6.2-sol` | 边界明确的模块实现、跨文件调试、集成测试 |
-| 快速 Terra | `gpt-6.1-terra` | 有时限的局部修复、快速定位和需要少量判断的检查 |
-| 简单 Luna | `gpt-6-luna` | 按固定规则提取、批量替换和重复核对，使用 max 和 Fast |
+主窗口每轮开始时先运行下方的 `resume`，包括用户要求继续、压缩上下文和重启后恢复。沿用原项目根目录。若早期任务指定过其他回执根目录，同时带上原 `--runs-dir`。新任务会在项目的 `.workflow-runs` 下登记自定义回执位置。查到多个待处理项时逐项核对。子代理只执行简报，不参与主窗口收件，也不再分派。
 
-Codex 先核对技能旁的 `scripts/resolve_models.py` 与当前宿主可用目录。Astra 和 Sol 按系列选最新稳定版，Terra 和 Luna 核对配置中的指定版本。只读查询不写配置。用户指定版本时按指定版本执行，跳过相应自动升级。目录、权限或工具不可用时保留原配置，说明受影响的任务，不虚报切换成功。主窗口和审查建议 xhigh，按任务调整推理强度，不修改用户的速度偏好。
+1. `running`、`submitting`、`submission_unknown` 或连接中断时，只用原 `job_file` 和 sessionId 继续查询。只有 idle、过程输出、部分文件或长时间无消息都不能证明已完成。待授权时处理原请求，不扩大权限。
+2. DSH 的同一轮须有匹配的 turn.start 和 turn.end，结果为 done，且返回非空正文。缺正文的终态继续查同一轮，不能据此重做。出现不同会话或轮次时先核实原任务。Codex 也须有当前轮完成通知和实际结果。
+3. 读取完整的 `result.txt`，确认对应的任务、产物和验证证据。预览可能截断。用回执的 `result_sha256` 执行 `accept`，只确认已经核对的那份内容。确认收件不代表成品通过独立验收。发现缺项时保留已完成部分，只处理剩余范围。
+4. 回执未确认时，派发器返回 `pending` 并列出原任务。不要更换标题、项目路径或另开会话重发。只做不依赖结果且文件范围不重叠的工作。没有独立工作时等待并查询。终止或失败须有明确证据，接回前核对已有产物。
 
-先判断授权、风险、模态和必要工具。图片、音视频、截图、扫描件及渲染检查走具备所需能力的宿主原生入口，由独立 Astra 核验原件。模型名称不能证明支持相应模态。Luna 和 DSH 仅限非多模态任务，不能用转述代替视觉核验。
+## 选用模型
 
-再按判断难度分工。简单且可机械核验的步骤交给 Luna。有时限且范围明确的步骤交给 Terra。中等复杂度的工作交给 Sol。涉及歧义、权限或关键取舍时由 Astra 处理。赶时间时拆出能独立快办的部分，保留必要的检查。新证据改变难度时，先核对已完成部分和原任务状态，再分配剩余工作。无需为了凑齐四档拆分简单问答。
+日常工作留在当前主窗口。**只有需要切换模型或独立验收时才新开子代理**。调强度、分步骤或追求并行本身都不需要另开上下文。使用宿主原生计划和工具。需要切换时先查确切型号、模态、工具、权限与并发上限。只能传必要简报和获授权的输入，保留用户改动，不能扩大权限。无法满足要求时说明限制。
 
-## 接收与分派
+| 工作 | 选择 |
+| --- | --- |
+| 日常工作和默认子代理 | Astra（`gpt-6.3-astra`）medium 或 Sol（`gpt-6.2-sol`）xhigh，随当前方案 |
+| 攻坚 | 复杂架构决策、关键权限判断、反复失败的疑难排查由 Astra xhigh 处理，必要时用宿主已支持的更高强度 |
+| 电脑操控 | 需要识别屏幕并点击、输入、拖动、操作浏览器或桌面应用时，强制使用具备交互工具的原生 Terra（`gpt-6.1-terra`） |
+| 多模态 | 图片、音视频、截图内容、扫描件和渲染检查强制原生 Astra。常规 medium，复杂 high，攻坚 xhigh 或更高 |
+| 简单重复或速度优先 | 文本任务交 DSH，替代 Luna。核实可共享范围，不传凭据 |
+| 独立验收 | 由未参与实现的 Astra high 或 Sol xhigh 只读验收，跟随当前日常方案。涉及视觉或音视频证据时必须由独立 Astra high 查看原件 |
 
-优先沿用宿主已有计划、原生子代理、状态查询和审查入口。核对执行者的确切型号、工具和权限。子任务简报只含目标、必要输入、允许修改的文件、约束、验收方法及回报格式。附上问题库入口和相关编号，要求执行者先查询再处理，回传脱敏报错及验证证据。由主窗口串行维护问题库。
+界面截图用于决定下一步操作时交 Terra。截图作为需要解读的素材时交 Astra。混合任务按操作与判断拆开，不能让文字转述代替原件。速度优先不能覆盖电脑操作、素材判断、攻坚或独立验收的要求。
 
-需要跨进程回执或原生入口不能满足参数要求时，可用 `python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py --help` 查看参数。下列命令分别演示中等、快速、简单、独立验收与查询。只在已授权目录工作，默认只读，确需写入时显式指定 `--sandbox workspace-write`。此脚本只接收文本任务，`--multimodal` 会拒绝派发，不会自动识别简报中的模态。
+`resolve_models.py` 按数值比较可见的稳定版本，排除隐藏版和预览版，优先遵守 `pinned_models`。默认 `--profile auto`，Sol 追平或超过 Astra 时选 Sol，Astra 领先时选 Astra。`--profile astra` 或 `--profile sol` 可手动固定方案。只读查询不改变默认值。仅在授权的可信安装中用 `--apply-workflow` 保存工作流或用 `--apply-defaults` 同步主窗口和默认子代理的型号及强度。已启动的会话不随配置切换。缺目录、型号或权限时保留原设置并报告。
+
+## 派发与收件
+
+在技能的 scripts 目录可用 `route` 预览选择，`--computer-use`、`--multimodal` 和 `--challenge` 分别标记交互、素材判断和攻坚。文本派发器不能传递图像或控制界面，遇到前两种标记会要求使用相应的原生入口。它不识别简报语义，主窗口须先分类。默认只读。需要切换文本执行者时用 `--backend`，当前会话与默认型号不一致时传 `--current-model`。完整参数见 `python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py --help`。
 
 ```sh
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --backend sol --cwd "/absolute/project" --task-title "模块实现" --brief-file "/absolute/task.txt" --sandbox workspace-write
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --speed-priority --cwd "/absolute/project" --task-title "快速定位" --brief-file "/absolute/fast.txt"
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --backend luna --cwd "/absolute/project" --task-title "固定规则核对" --brief-file "/absolute/simple.txt"
-python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --phase review --cwd "/absolute/project" --task-title "独立验收" --brief-file "/absolute/review.txt" --sandbox read-only
+python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py resume --cwd "/absolute/project"
 python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py status --job-file "/absolute/project/.workflow-runs/cw-.../job.json"
+python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py accept --job-file "/absolute/project/.workflow-runs/cw-.../job.json" --sha256 "<result_sha256>"
+python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --simple --cwd "/absolute/project" --task-title "逐项核对" --brief-file "/absolute/simple.txt"
+python3 .agents/skills/codex-tiered-workflow/scripts/dispatch.py submit --phase review --cwd "/absolute/project" --task-title "独立验收" --brief-file "/absolute/review.txt" --sandbox read-only
 ```
 
-## 可选的 DeepSeek 与 DSH
+`--speed-priority` 与 `--simple` 均使用 DSH。先用 `discover` 核对实时目录。官方 DeepSeek V4.1 Flash 优先，目标为 v4.1f1214，暂兼容 1017。按目录实际标识选择。只有系列名时如实报告，不把别名当成已验证的后端构建号。已有的明确模型选择优先，切回官方自动选择可在授权同步时加 `--prefer-official`。官方不可用时先报告，未经授权不改走其他供应商。凭据只留在宿主安全设置中。
 
-仅在用户明确选择该路径且授权传递必要材料时启用。优先使用应用内模型和安全凭据设置，禁止把密钥写入简报、项目或回执。缺少应用内能力时才用 DSH Bridge，先运行 `dispatch.py discover` 核对实际目录和权限，显式指定 `--backend dsh`。原本在 DSH 中开展的工作可用本会话原生入口。外部派发使用同一真实项目目录，标题只在简报和回执保留，不保证界面标题同步。
-
-普通 DSH 任务仍由 Astra 验收。仅明确选择 DSH 速度优先流程时，执行与独立验收都显式传入 `--backend dsh --speed-priority`，验收另加 `--phase review --sandbox read-only`。每次提交使用独立会话。其他快速任务执行默认 Terra，独立验收默认 Astra。
-
-## 等待与异常处理
-
-通过派发脚本得到任务回执后，保留该任务的 `job_file` 和 sessionId，并定期用 `status` 查询同一任务。Codex 执行者的 `completed` 须有真实轮次结束通知；DSH 的 `completed` 须有当前轮 `turn.end` 且结果为 `done`，仅有 `idle` 不算完成。只有同一轮返回非空结果才能继续。结果保存在回执目录的 `result.txt`。`needs_attention` 由旗舰档接回处理；权限不足不自动扩大权限。`submission_unknown` 表示投递状态不确定，先按回执中的同一 sessionId 查询 DSH，不能另建任务盲重试。
-
-所有任务须等待当前轮真正完成、结果内容返回，并读取 `result.txt` 及必要产物后，才能基于其结果开展整合、验收或其他依赖步骤。在此之前，主窗口及其他执行者只处理与该任务无依赖、文件范围不重叠的并行工作；没有可并行的工作时就等待并查询状态。不得跳过执行者返回的内容，不得依据预计结论、过程日志或尚未完成的文件推进后续步骤，也不得自行或另行派发重复调查、实现或验收同一任务。任务运行较久或暂时无新输出不构成接管理由。
-
-DSH 不可用、未启动、模型未配置或任务失败时，回报具体阻碍。只有确认原任务不再执行，或用户明确要求中止且已完成中止后，旗舰档才可在原授权内接回分析或修复；接回前核对已有产物并明确剩余范围，避免重复工作。`needs_attention` 先处理请求或阻碍并确认任务状态，不能直接视为任务失败。不能悄悄换档、改模型或自动安装其他依赖。没有可用执行接口时如实说明。
-
-## 并行与上下文
-
-只在任务独立、工具允许且确有收益时并行；遵守当前并发上限。为各执行者分配互不重叠的文件，共享入口和集成修改由旗舰档串行协调。共享目录没有隔离效果，必须保留用户与其他执行者的修改。被派发的执行者只完成收到的简报，不递归重分配。
-
-子代理使用当前工具支持的确切模型标识；优先 `fork_turns="none"` 并提供完整简报，只在必要时使用有限轮次。需要模型覆盖时不能使用完整历史 fork。
-
-回报包含完成情况、结论、产物路径、实际验证结果、风险与待决事项。完整日志留在文件中，主窗口只读决策需要的片段。中低档执行者遇到业务判断、范围扩大、权限问题或测试失败，停止相关修改并回报旗舰档，由旗舰档决定下一步。
+需要另开子代理时使用确切的模型和强度，优先 `fork_turns="none"`。简报只给目标、必要输入、允许修改的范围、约束、验收方法和回报格式，并附问题库入口与相关编号。共享文件由主窗口串行协调。子代理只回传结论、产物路径、验证证据、风险和待决事项。主窗口串行维护问题库。
 
 ## 独立验收与发布
 
-成品由未参与实现的 Astra 独立只读验收。显式 DSH 速度优先模式按上节执行。只提供成品、具体要求和必要原始材料，不附制作过程或预设结论。自检不能代替独立验收。审查者不可用时说明限制。实质问题交回修复，只复验受影响部分。
+只提供最终文件、具体要求和必要原始材料，不附制作过程或预设结论。自检不能替代独立验收。审查者不可用时说明限制。实质问题交回修复，只复验受影响部分。
+
+用户从 GitHub 更新工作流后，确认实际更新成功，主动在当前对话发送一段本次版本的更新摘要。安装器返回 `update_summary` 时直接采用。若只更新了仓库，核对更新前后提交与变更记录，说明源码和已安装版本的区别。同一次更新只告知一次，预览、失败或没有变化时不发成功摘要。无需向外部联系人发送。
 
 每次更新工作流都要复核新增、修正和失效的问题。先同步本地正文与索引，再把经验证、与工作流相关且能安全公开的方法整理进发布仓库的 `docs/workflow-cases.md`。按版本列明本次核对的编号，没有变更时注明原因。不要复制私人记录或原始证据。更新 .gitignore 和发布检查，核对工作树及实际暂存内容后再提交。发布须有用户授权。
 

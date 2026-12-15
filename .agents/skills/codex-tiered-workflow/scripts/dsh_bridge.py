@@ -151,25 +151,41 @@ def _enabled(items):
 
 
 def _model(catalog, explicit):
-    available = []
-    defaults = []
-    for item in _enabled(catalog):
-        if isinstance(item.get("selectionId"), str):
-            available.append(item["selectionId"])
-            if item.get("default") is True or item.get("isDefault") is True:
-                defaults.append(item["selectionId"])
-        available.extend(option["selectionId"] for option in _enabled(item.get("reasoningItems", []))
-                         if isinstance(option.get("selectionId"), str))
+    """Select only enabled entries. A local pin is an explicit provider choice."""
+    enabled = _enabled(catalog)
+    ids = [entry["selectionId"] for item in enabled
+           for entry in [item, *_enabled(item.get("reasoningItems", []))]
+           if isinstance(entry.get("selectionId"), str) and entry["selectionId"]]
     if explicit:
-        if explicit not in available:
-            raise BridgeError("Choose an enabled model selection ID from discover()")
+        if ids.count(explicit) != 1:
+            raise BridgeError("Choose a unique enabled model selection ID from discover()")
         return explicit
-    base = [item["selectionId"] for item in _enabled(catalog) if isinstance(item.get("selectionId"), str)]
-    if len(defaults) == 1:
-        return defaults[0]
-    if len(base) == 1:
-        return base[0]
-    raise BridgeError("DSH exposes multiple models without a default; pass model from discover()")
+    # Use the actual catalog ID. Do not synthesize a selection from a version label.
+    ranked = []
+    for item in enabled:
+        meta = item.get("metadata", {})
+        if meta.get("provider") not in ("deepseek-account", "deepseek"):
+            continue
+        model = str(meta.get("model", "")).strip().lower()
+        base = r"(?:deepseek[- ]?)?v4\.1[- ]?(?:flash|f)"
+        pattern = base + r"(?:[- ]?(1214|1017))?"
+        if model != "deepseek-flash" and not re.fullmatch(pattern, model):
+            continue
+        labels = (model, meta.get("modelName"), item.get("title"))
+        matches = [m for label in labels if isinstance(label, str)
+                   if (m := re.fullmatch(pattern, label.strip(), re.I))]
+        if not matches:
+            continue
+        ranks = {"1214": 0, "1017": 1, None: 2}
+        key = item.get("selectionId")
+        if key and ids.count(key) == 1:
+            ranked.append((min(ranks[m[1]] for m in matches), key))
+    if not ranked:
+        raise BridgeError("Official DeepSeek V4.1 Flash unavailable. Check discover() before selecting another provider")
+    ranked.sort()
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        raise BridgeError("Ambiguous official Flash model. Choose a selection ID from discover()")
+    return ranked[0][1]
 
 
 def _permission(catalog, explicit, sandbox="read-only"):
@@ -242,6 +258,12 @@ def submit(cwd: str | Path, content: str, session_id: str, client_message_id: st
         catalogs = _catalogs(client)
         selections = {"model": _model(catalogs["models"], model),
                       "permission": _permission(catalogs["permissions"], permission, sandbox)}
+        chosen = next(item for item in _enabled(catalogs["models"])
+                      if item.get("selectionId") == selections["model"]
+                      or any(opt.get("selectionId") == selections["model"]
+                             for opt in _enabled(item.get("reasoningItems", []))))
+        meta = chosen.get("metadata", {})
+        selected = {k: meta.get(k) for k in ("provider", "model", "modelName")}
         agent_preset = _preset(catalogs["agent_presets"], preset)
     except (BridgeError, ValueError, OSError, TypeError, KeyError) as exc:
         if client is not None:
@@ -257,18 +279,33 @@ def submit(cwd: str | Path, content: str, session_id: str, client_message_id: st
         if result.get("sessionId") != session_id or result.get("externalSessionId") != identity["externalSessionId"]:
             raise BridgeError("DSH accepted the task with an unexpected session identity")
         return {"accepted": True, **identity, "cwd": str(path.resolve()),
-                "clientMessageId": client_message_id, "selections": selections, "agentPreset": agent_preset}
+                "clientMessageId": client_message_id, "selections": selections,
+                "selectedModel": selected, "agentPreset": agent_preset}
 
 
 def status(session_id: str, *, endpoint_path: str | Path = DEFAULT_ENDPOINT,
            timeout: float = DEFAULT_TIMEOUT, limit: int = 200) -> dict[str, Any]:
-    """Return state plus the latest turn's answer; omit tool activity and history."""
+    """Verify identity and pagination before returning the original dispatch turn."""
     identity = _session(session_id)
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
+
+    def checked(reply):
+        if any(key in reply and reply[key] != value for key, value in identity.items()):
+            raise BridgeError("Unexpected DSH session identity in response")
+        return reply
+
     with _Client(endpoint_path, timeout) as client:
-        state = client.call("session.getState", identity)
-        snapshot = client.call("session.getSnapshot", {**identity, "limit": limit})
+        state = checked(client.call("session.getState", identity))
+        snapshot = checked(client.call("session.getSnapshot", {**identity, "limit": limit}))
+        # Some Desktop versions interpret limit as "last N" without a cursor.
+        # Request the full projection once, never create a second task.
+        total = snapshot.get("metadata", {}).get("totalItems")
+        if (not snapshot.get("nextCursor") and snapshot.get("snapshotComplete") is False
+                and (len(snapshot.get("items", [])) == limit
+                     or (type(total) is int and total > len(snapshot.get("items", []))))):
+            snapshot = checked(client.call("session.getSnapshot", identity))
+        page = snapshot
         items = list(snapshot.get("items", []))
         cursor = snapshot.get("nextCursor")
         seen = set()
@@ -276,19 +313,27 @@ def status(session_id: str, *, endpoint_path: str | Path = DEFAULT_ENDPOINT,
             if cursor in seen:
                 raise BridgeError("Repeated snapshot cursor")
             seen.add(cursor)
-            page = client.call("session.getSnapshot", {**identity, "cursor": cursor})
+            page = checked(client.call("session.getSnapshot", {**identity, "cursor": cursor}))
             items.extend(page.get("items", []))
             cursor = page.get("nextCursor")
+        complete = page.get("snapshotComplete", page.get("complete", True)) is True
+        if type(total) is int and len(items) < total:
+            complete = False
         items = [item for item in items if isinstance(item, dict)]
         items.sort(key=lambda item: item.get("orderSeq", 0))
         end = next((item for item in reversed(items) if item.get("type") == "turn.end"), None)
+        starts = {item.get("turnId") for item in items if item.get("type") == "turn.start"}
         latest_start = next((item for item in reversed(items) if item.get("type") == "turn.start"), None)
         latest_user = next((item for item in reversed(items) if item.get("role") == "user"), None)
         end_order = end.get("orderSeq", -1) if end else -1
         start_order = latest_start.get("orderSeq", 0) if latest_start else 0
-        terminal = bool(end and latest_start and latest_start.get("turnId")
+        # A dispatch session owns one request. Never consume a later manual turn.
+        conflict = len(starts) > 1 or sum(i.get("role") == "user" and i.get("type") == "message"
+                                          for i in items) > 1
+        terminal = bool(complete and not conflict and end and latest_start and latest_start.get("turnId")
                         and end.get("turnId") == latest_start["turnId"]
                         and state.get("status") in ("idle", "error")
+                        and (state.get("status") == "idle" or end.get("status") != "done")
                         and start_order < end_order
                         and (not latest_user or latest_user.get("orderSeq", 0) < end_order))
         turn_id = end.get("turnId") if terminal else (latest_start or {}).get("turnId")
@@ -303,5 +348,5 @@ def status(session_id: str, *, endpoint_path: str | Path = DEFAULT_ENDPOINT,
                 "answer": next((text for text in reversed(answers) if isinstance(text, str) and text.strip()), ""),
                 "turnId": turn_id, "sourceState": state.get("sourceState"),
                 "selections": state.get("selections", {}), "watermark": snapshot.get("watermark"),
-                "snapshotComplete": snapshot.get("snapshotComplete", False),
-                "needsAttention": state.get("status") in ("waiting_approval", "blocked")}
+                "snapshotComplete": complete,
+                "needsAttention": conflict or state.get("status") in ("waiting_approval", "blocked")}
